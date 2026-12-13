@@ -42,6 +42,7 @@ final class ReaderOtaFlasher {
 
     private static final UUID SVC_MAIN = UUID.fromString("0000221f-0000-1000-8000-00805f9b34fb");
     private static final UUID CHR_MAIN = UUID.fromString("0000331f-0000-1000-8000-00805f9b34fb");
+    private static final UUID CHR_MAIN_NTF = UUID.fromString("00003320-0000-1000-8000-00805f9b34fb");
     private static final UUID CCCD = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
 
     static final int OP_INFO = 0x50;
@@ -359,6 +360,10 @@ final class ReaderOtaFlasher {
         int nextLogPct = 25;
         long lastUiMs = 0L;
         long startMs = SystemClock.elapsedRealtime();
+        boolean halfDuplex = (Build.VERSION.SDK_INT < 33 && session.sharedNotifyChr);
+        int peerNotifyStep = (windowBytes >= 8192) ? 2048 : 1024;
+        AppLog.i(TAG, "OTA 流控参数 chunkMax=" + chunkMax + " windowBytes=" + windowBytes
+                + " halfDuplex=" + halfDuplex + " step=" + peerNotifyStep);
 
         while (acked < total) {
             if (Thread.currentThread().isInterrupted()) {
@@ -366,12 +371,12 @@ final class ReaderOtaFlasher {
             }
 
             // 先非阻塞抽干已到达的水位/错序通知。
-            int[] stAck = drainDataNotifies(session, acked);
+            int[] stAck = drainDataNotifies(session, acked, total);
             if (stAck[0] == ST_SEQ) {
                 retries++;
                 // 吞掉窗口内排队到达的同一批过期 ST_SEQ 通知，仅回退重发一次，避免连续退回雪崩。
                 sleepInterruptedly(40L);
-                int[] drained = drainDataNotifies(session, stAck[1]);
+                int[] drained = drainDataNotifies(session, stAck[1], total);
                 int resyncOff = Math.max(stAck[1], drained[1]);
                 AppLog.w(TAG, "收到 ST_SEQ 错序重同步 sent=" + sent + " -> offset=" + resyncOff + " (retry " + retries + ")");
                 if (retries > 24) {
@@ -396,7 +401,9 @@ final class ReaderOtaFlasher {
                 break;
             }
 
+            boolean needHalfDuplexWait = false;
             if (sent < total && (sent - acked) < windowBytes) {
+                int prevSent = sent;
                 int take = Math.min(chunkMax, total - sent);
                 byte[] pkt = new byte[4 + take];
                 pkt[0] = (byte) OP_DATA;
@@ -416,10 +423,28 @@ final class ReaderOtaFlasher {
                             sent / 1024, (total + 1023) / 1024, kbPerSec);
                     listener.onStage("传输固件", detail, (float) sent / total);
                 }
-            } else {
-                // 窗口满或等待末尾水位：阻塞等待下一条 0x52 通知。
-                byte[] ntf = session.awaitNotify(OP_DATA, WINDOW_WAIT_TIMEOUT_MS);
-                if (ntf == null) {
+
+                if (halfDuplex && ((sent / peerNotifyStep) > (prevSent / peerNotifyStep) || sent == total)) {
+                    // API < 33 连旧固件时，跨过 0x52 通知步进或发满整包后先等回包再发，防 mValue 并发覆写
+                    needHalfDuplexWait = true;
+                } else {
+                    continue;
+                }
+            }
+
+            if (needHalfDuplexWait || sent >= total || (sent - acked) >= windowBytes) {
+                // 窗口满、等待末尾水位或半双工跨步等待：阻塞等待下一条合法 0x52 通知。
+                long waitDeadline = SystemClock.elapsedRealtime() + WINDOW_WAIT_TIMEOUT_MS;
+                int[] parsed = null;
+                while (true) {
+                    long rem = waitDeadline - SystemClock.elapsedRealtime();
+                    if (rem <= 0) break;
+                    byte[] ntf = session.awaitNotify(OP_DATA, rem);
+                    if (ntf == null) break;
+                    parsed = parseDataNotify(ntf, total);
+                    if (parsed != null) break;
+                }
+                if (parsed == null) {
                     retries++;
                     AppLog.w(TAG, "窗口等待超时 sent=" + sent + " acked=" + acked + " -> 重发 (retry " + retries + ")");
                     if (retries > 24) {
@@ -428,7 +453,6 @@ final class ReaderOtaFlasher {
                     sent = acked;
                     continue;
                 }
-                int[] parsed = parseDataNotify(ntf);
                 if (parsed[0] == ST_OK) {
                     if (parsed[1] > acked) {
                         acked = parsed[1];
@@ -436,7 +460,7 @@ final class ReaderOtaFlasher {
                 } else if (parsed[0] == ST_SEQ) {
                     retries++;
                     sleepInterruptedly(40L);
-                    int[] drained = drainDataNotifies(session, parsed[1]);
+                    int[] drained = drainDataNotifies(session, parsed[1], total);
                     int resyncOff = Math.max(parsed[1], drained[1]);
                     AppLog.w(TAG, "窗口阻塞期收到 ST_SEQ sent=" + sent + " -> offset=" + resyncOff + " (retry " + retries + ")");
                     if (retries > 24) {
@@ -458,14 +482,17 @@ final class ReaderOtaFlasher {
         listener.onStage("传输固件", String.format("%d / %d KB", (total + 1023) / 1024, (total + 1023) / 1024), 1f);
     }
 
-    private static int[] drainDataNotifies(Session session, int curAcked) throws IOException {
+    private static int[] drainDataNotifies(Session session, int curAcked, int total) throws IOException {
         int acked = curAcked;
         while (true) {
             byte[] ntf = session.pollNotify(OP_DATA);
             if (ntf == null) {
                 return new int[]{ST_OK, acked};
             }
-            int[] parsed = parseDataNotify(ntf);
+            int[] parsed = parseDataNotify(ntf, total);
+            if (parsed == null) {
+                continue;
+            }
             if (parsed[0] == ST_OK) {
                 if (parsed[1] > acked) {
                     acked = parsed[1];
@@ -478,13 +505,19 @@ final class ReaderOtaFlasher {
         }
     }
 
-    private static int[] parseDataNotify(byte[] ntf) throws IOException {
-        if (ntf.length < 6) {
-            throw new IOException("设备进度通知格式异常");
+    /** 校验 0x52 通知必须为 6 B 且正常水位不超过总字节数，过滤 API < 33 反向覆写脏包。 */
+    private static int[] parseDataNotify(byte[] ntf, int total) {
+        if (ntf == null || ntf.length != 6) {
+            AppLog.w(TAG, "忽略长度异常的 0x52 通知 len=" + (ntf != null ? ntf.length : -1));
+            return null;
         }
         int st = ntf[1] & 0xFF;
         int written = ((ntf[2] & 0xFF) << 24) | ((ntf[3] & 0xFF) << 16)
                 | ((ntf[4] & 0xFF) << 8) | (ntf[5] & 0xFF);
+        if (st == ST_OK && written > total) {
+            AppLog.w(TAG, "忽略越界 0x52 水位 written=" + written + " total=" + total);
+            return null;
+        }
         return new int[]{st, written};
     }
 
@@ -591,6 +624,8 @@ final class ReaderOtaFlasher {
         private final ArrayDeque<byte[]> notifies = new ArrayDeque<>();
         private BluetoothGatt gatt;
         private BluetoothGattCharacteristic mainChr;
+        private BluetoothGattCharacteristic notifyChr;
+        boolean sharedNotifyChr;
         private Stage pending;
         private long deadline;
         private IOException failure;
@@ -612,12 +647,20 @@ final class ReaderOtaFlasher {
                 if (mainChr == null) {
                     throw new IOException("未找到阅读器数据特征 (0x331F)");
                 }
-                BluetoothGattDescriptor cccd = mainChr.getDescriptor(CCCD);
-                if (cccd == null) {
-                    throw new IOException("缺少 0x331F 通知描述符");
+                BluetoothGattCharacteristic ntfChr = svc.getCharacteristic(CHR_MAIN_NTF);
+                if (ntfChr != null && ntfChr.getDescriptor(CCCD) != null) {
+                    notifyChr = ntfChr;
+                    sharedNotifyChr = false;
+                } else {
+                    notifyChr = mainChr;
+                    sharedNotifyChr = true;
                 }
-                if (!gatt.setCharacteristicNotification(mainChr, true)) {
-                    throw new IOException("无法启用 0x331F 通知");
+                BluetoothGattDescriptor cccd = notifyChr.getDescriptor(CCCD);
+                if (cccd == null) {
+                    throw new IOException("缺少通知描述符");
+                }
+                if (!gatt.setCharacteristicNotification(notifyChr, true)) {
+                    throw new IOException("无法启用通知");
                 }
                 try {
                     perform(Stage.MTU, IO_TIMEOUT_MS, () -> gatt.requestMtu(247));
@@ -632,7 +675,7 @@ final class ReaderOtaFlasher {
                             BluetoothDevice.PHY_LE_2M_MASK,
                             BluetoothDevice.PHY_OPTION_NO_PREFERRED);
                 }
-                AppLog.i(TAG, "OTA GATT 就绪 mtu=" + mtu);
+                AppLog.i(TAG, "OTA GATT 就绪 mtu=" + mtu + " dedicatedNotify=" + (!sharedNotifyChr));
             }
         }
 
@@ -846,7 +889,7 @@ final class ReaderOtaFlasher {
                         if (!closed) {
                             fail(new IOException("阅读器蓝牙连接已断开（状态 " + status + "）"));
                         } else {
-                            notifyAll();
+                            Session.this.notifyAll();
                         }
                     } else if (status != BluetoothGatt.GATT_SUCCESS) {
                         fail(new IOException("蓝牙连接失败（状态 " + status + "）"));
@@ -906,7 +949,7 @@ final class ReaderOtaFlasher {
             private void pushNotify(byte[] raw) {
                 synchronized (Session.this) {
                     notifies.addLast(Arrays.copyOf(raw, raw.length));
-                    notifyAll();
+                    Session.this.notifyAll();
                 }
             }
         };

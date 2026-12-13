@@ -41,6 +41,7 @@ final class ReaderTransfer {
 
     private static final UUID SVC_MAIN = UUID.fromString("0000221f-0000-1000-8000-00805f9b34fb");
     private static final UUID CHR_MAIN = UUID.fromString("0000331f-0000-1000-8000-00805f9b34fb");
+    private static final UUID CHR_MAIN_NTF = UUID.fromString("00003320-0000-1000-8000-00805f9b34fb");
     private static final UUID SVC_RXTX = UUID.fromString("00001f10-0000-1000-8000-00805f9b34fb");
     private static final UUID CHR_RXTX = UUID.fromString("00001f1f-0000-1000-8000-00805f9b34fb");
     private static final UUID CCCD = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
@@ -233,9 +234,12 @@ final class ReaderTransfer {
     private static void streamBookData(Session s, byte[] data, Listener listener) throws IOException {
         int total = data.length;
         int chunkMax = Math.max(16, Math.min(243, s.mtu - 4));
-        // 固件收包队列深 64 并配 4 KiB SD 写缓冲：将窗口放宽到 8 KiB，充分发挥 DLE/2M PHY 吞吐。
+        // 固件收包队列深 64 并配 4 KiB SD 写缓冲：全双工/0x3320 下将窗口放宽到 8 KiB；
+        // 若在 API < 33 且连接未升级 0x3320 的旧固件，按 256 B 水位步进半双工交错防覆写。
         int windowBytes = Math.min(8192, Math.max(chunkMax * 8, chunkMax * 32));
-        AppLog.i(TAG, "传书流控参数 mtu=" + s.mtu + " chunkMax=" + chunkMax + " windowBytes=" + windowBytes);
+        boolean halfDuplex = (Build.VERSION.SDK_INT < 33 && s.sharedNotifyChr);
+        AppLog.i(TAG, "传书流控参数 mtu=" + s.mtu + " chunkMax=" + chunkMax
+                + " windowBytes=" + windowBytes + " halfDuplex=" + halfDuplex);
 
         int sent = 0;
         int acked = 0;
@@ -246,31 +250,26 @@ final class ReaderTransfer {
             if (Thread.currentThread().isInterrupted()) {
                 throw new InterruptedIOException("已取消");
             }
-            acked = drainBookWatermarks(s, acked, sent, chunkMax);
+            acked = drainBookWatermarks(s, acked, sent, chunkMax, total);
 
             if ((sent - acked) >= windowBytes) {
-                byte[] ntf = s.awaitNotify(OP_BOOK_DATA, WINDOW_TIMEOUT_MS);
-                if (ntf == null) {
-                    AppLog.w(TAG, "传书水位超时 sent=" + sent + " acked=" + acked);
-                    throw new IOException("传输超时，设备未确认进度");
-                }
-                int w = parseU24Watermark(ntf);
-                if (w == 0 && sent > chunkMax) {
-                    AppLog.w(TAG, "设备主动中止接收书籍 sent=" + sent + " acked=" + acked);
-                    throw new IOException("设备中止了接收，请重试");
-                }
-                if (w > acked) {
-                    acked = w;
-                }
+                acked = awaitBookWatermark(s, acked, sent, chunkMax, total, acked + 1);
                 continue;
             }
 
+            int prevSent = sent;
             int take = Math.min(chunkMax, total - sent);
             byte[] pkt = new byte[1 + take];
             pkt[0] = (byte) OP_BOOK_DATA;
             System.arraycopy(data, sent, pkt, 1, take);
             s.writeMain(pkt, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE);
             sent += take;
+
+            if (halfDuplex && ((sent / 256) > (prevSent / 256))) {
+                // 等待旧固件跨过 256 B 境界回传 4 B 水位后再发下一包，避免 mValue 读写碰撞
+                int targetMin = (sent / 256) * 256;
+                acked = awaitBookWatermark(s, acked, sent, chunkMax, total, targetMin);
+            }
 
             long now = SystemClock.elapsedRealtime();
             if (now - lastUiMs >= 150L || sent == total) {
@@ -290,7 +289,8 @@ final class ReaderTransfer {
             if (rem <= 0) break;
             byte[] ntf = s.awaitNotify(OP_BOOK_DATA, Math.min(rem, 250L));
             if (ntf == null) continue;
-            int w = parseU24Watermark(ntf);
+            int w = parseBookWatermark(ntf, total);
+            if (w < 0) continue;
             if (w == 0) {
                 throw new IOException("设备中止了接收，请重试");
             }
@@ -304,12 +304,44 @@ final class ReaderTransfer {
                 total, acked, elapsedMs / 1000f, avgKbps));
     }
 
-    private static int drainBookWatermarks(Session s, int curAcked, int sent, int chunkMax) throws IOException {
+    private static int awaitBookWatermark(Session s, int curAcked, int sent, int chunkMax,
+                                          int total, int targetMin) throws IOException {
+        int acked = curAcked;
+        long end = SystemClock.elapsedRealtime() + WINDOW_TIMEOUT_MS;
+        while (true) {
+            long rem = end - SystemClock.elapsedRealtime();
+            if (rem <= 0) {
+                AppLog.w(TAG, "传书水位超时 sent=" + sent + " acked=" + acked);
+                throw new IOException("传输超时，设备未确认进度");
+            }
+            byte[] ntf = s.awaitNotify(OP_BOOK_DATA, rem);
+            if (ntf == null) {
+                AppLog.w(TAG, "传书水位超时 sent=" + sent + " acked=" + acked);
+                throw new IOException("传输超时，设备未确认进度");
+            }
+            int w = parseBookWatermark(ntf, total);
+            if (w < 0) continue;
+            if (w == 0 && sent > chunkMax) {
+                AppLog.w(TAG, "设备主动中止接收书籍 sent=" + sent + " acked=" + acked);
+                throw new IOException("设备中止了接收，请重试");
+            }
+            if (w > acked) {
+                acked = w;
+            }
+            if (acked >= targetMin) {
+                return acked;
+            }
+        }
+    }
+
+    private static int drainBookWatermarks(Session s, int curAcked, int sent,
+                                           int chunkMax, int total) throws IOException {
         int acked = curAcked;
         while (true) {
             byte[] ntf = s.pollNotify(OP_BOOK_DATA);
             if (ntf == null) return acked;
-            int w = parseU24Watermark(ntf);
+            int w = parseBookWatermark(ntf, total);
+            if (w < 0) continue;
             if (w == 0 && sent > chunkMax) {
                 throw new IOException("设备中止了接收，请重试");
             }
@@ -319,9 +351,18 @@ final class ReaderTransfer {
         }
     }
 
-    private static int parseU24Watermark(byte[] ntf) {
-        if (ntf == null || ntf.length < 4) return 0;
-        return ((ntf[1] & 0xFF) << 16) | ((ntf[2] & 0xFF) << 8) | (ntf[3] & 0xFF);
+    /** 校验 0x11 水位通知合法性（必须为 4 B 且水位不超过总字节数），屏蔽反向覆写脏包。 */
+    private static int parseBookWatermark(byte[] ntf, int total) {
+        if (ntf == null || ntf.length != 4) {
+            AppLog.w(TAG, "忽略长度异常的 0x11 通知 len=" + (ntf != null ? ntf.length : -1));
+            return -1;
+        }
+        int w = ((ntf[1] & 0xFF) << 16) | ((ntf[2] & 0xFF) << 8) | (ntf[3] & 0xFF);
+        if (w > total) {
+            AppLog.w(TAG, "忽略越界 0x11 水位 w=" + w + " total=" + total);
+            return -1;
+        }
+        return w;
     }
 
     /** 探测新固件锁屏状态（老固件无 0x50 响应时静默跳过）。 */
@@ -461,6 +502,8 @@ final class ReaderTransfer {
         private final ArrayDeque<byte[]> notifies = new ArrayDeque<>();
         private BluetoothGatt gatt;
         private BluetoothGattCharacteristic mainChr;
+        private BluetoothGattCharacteristic notifyChr;
+        boolean sharedNotifyChr;
         BluetoothGattCharacteristic rxtxChr;
         private Stage pending;
         private long deadline;
@@ -483,15 +526,23 @@ final class ReaderTransfer {
                 if (mainChr == null) {
                     throw new IOException("未找到阅读器数据通道");
                 }
+                BluetoothGattCharacteristic ntfChr = svc.getCharacteristic(CHR_MAIN_NTF);
+                if (ntfChr != null && ntfChr.getDescriptor(CCCD) != null) {
+                    notifyChr = ntfChr;
+                    sharedNotifyChr = false;
+                } else {
+                    notifyChr = mainChr;
+                    sharedNotifyChr = true;
+                }
                 BluetoothGattService rxSvc = gatt.getService(SVC_RXTX);
                 if (rxSvc != null) {
                     rxtxChr = rxSvc.getCharacteristic(CHR_RXTX);
                 }
-                BluetoothGattDescriptor cccd = mainChr.getDescriptor(CCCD);
+                BluetoothGattDescriptor cccd = notifyChr.getDescriptor(CCCD);
                 if (cccd == null) {
                     throw new IOException("缺少通知描述符");
                 }
-                if (!gatt.setCharacteristicNotification(mainChr, true)) {
+                if (!gatt.setCharacteristicNotification(notifyChr, true)) {
                     throw new IOException("无法启用通知");
                 }
                 try {
@@ -507,7 +558,8 @@ final class ReaderTransfer {
                             BluetoothDevice.PHY_LE_2M_MASK,
                             BluetoothDevice.PHY_OPTION_NO_PREFERRED);
                 }
-                AppLog.i(TAG, "传输 GATT 就绪 mtu=" + mtu + " rxtx=" + (rxtxChr != null));
+                AppLog.i(TAG, "传输 GATT 就绪 mtu=" + mtu + " rxtx=" + (rxtxChr != null)
+                        + " dedicatedNotify=" + (!sharedNotifyChr));
             }
         }
 
@@ -719,7 +771,7 @@ final class ReaderTransfer {
                         if (!closed) {
                             fail(new IOException("连接已断开"));
                         } else {
-                            notifyAll();
+                            Session.this.notifyAll();
                         }
                     } else if (status != BluetoothGatt.GATT_SUCCESS) {
                         fail(new IOException("连接失败（状态 " + status + "）"));
@@ -775,7 +827,7 @@ final class ReaderTransfer {
             private void pushNotify(byte[] raw) {
                 synchronized (Session.this) {
                     notifies.addLast(Arrays.copyOf(raw, raw.length));
-                    notifyAll();
+                    Session.this.notifyAll();
                 }
             }
         };
