@@ -3624,7 +3624,8 @@ static void ble_data_chunk(const mp_ble_req_t *req, uint8_t kind)
     }
     mp_app_state.last_pkt_ms = now_ms();
 
-    if ((s_up_written / MP_BLE_NOTIFY_STEP) > (s_up_notified / MP_BLE_NOTIFY_STEP)) {
+    if ((s_up_written / MP_BLE_NOTIFY_STEP) > (s_up_notified / MP_BLE_NOTIFY_STEP) ||
+        (s_up_written == s_up_total && s_up_notified != s_up_written)) {
         s_up_notified = s_up_written;
         notify_u24(op, s_up_written);
     }

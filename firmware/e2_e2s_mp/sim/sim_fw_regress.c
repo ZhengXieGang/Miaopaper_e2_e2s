@@ -256,6 +256,7 @@ static uint16_t ble_upload_book(const char *title, const uint8_t *body,
     CHECK_EQ_U(mp_app_state.uploading, 1u);
     CHECK_EQ_U(mp_ble_upload_active(), 1u);
 
+    sim_hal_ble_clear_tx();
     uint32_t off = 0;
     while (off < body_len) {
         uint32_t chunk = body_len - off;
@@ -265,6 +266,12 @@ static uint16_t ble_upload_book(const char *title, const uint8_t *body,
         ble_send(MP_OP_BOOK_DATA, body + off, (uint8_t)chunk);
         off += chunk;
     }
+    CHECK(sim_hal_ble_tx_count() >= 1u);
+    const sim_ble_pkt_t *last_ntf = sim_hal_ble_tx_at(sim_hal_ble_tx_count() - 1u);
+    CHECK_EQ_U(last_ntf->len, 4u);
+    CHECK_EQ_U(last_ntf->data[0], MP_OP_BOOK_DATA);
+    CHECK_EQ_U(((uint32_t)last_ntf->data[1] << 16) |
+               ((uint32_t)last_ntf->data[2] << 8) | last_ntf->data[3], body_len);
 
     sim_hal_ble_clear_tx();
     ble_send(MP_OP_BOOK_END, NULL, 0);

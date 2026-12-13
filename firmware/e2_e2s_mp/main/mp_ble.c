@@ -149,10 +149,11 @@ static bool s_pm_run_held;
 #endif
 
 /* GATT 值句柄（注册后由 NimBLE 填写） */
-static uint16_t s_h_main;   /* 0x331F */
-static uint16_t s_h_rxtx;   /* 0x1F1F（只写，不 notify） */
-static uint16_t s_h_batt;   /* 0x2A19 */
-static uint16_t s_h_temp;   /* 0x2A1F */
+static uint16_t s_h_main;     /* 0x331F */
+static uint16_t s_h_main_ntf; /* 0x3320（独立上行 Notify） */
+static uint16_t s_h_rxtx;     /* 0x1F1F（只写，不 notify） */
+static uint16_t s_h_batt;     /* 0x2A19 */
+static uint16_t s_h_temp;     /* 0x2A1F */
 
 static uint16_t s_conn = BLE_HS_CONN_HANDLE_NONE;
 static volatile bool s_connected;
@@ -177,6 +178,7 @@ static uint32_t s_adv_data_ms;
 static uint8_t s_adv_svc_data[2 + MP_BLE_ADV_SVC_PAYLOAD];
 
 /* 订阅状态（断连时 NimBLE 会清 CCCD，这里同步清零）。 */
+static volatile uint8_t s_main_ntf_sub; /* 0x3320 订阅态：1=独立通道，0=兼容回退 0x331F */
 static volatile uint8_t s_batt_sub;
 static volatile uint8_t s_temp_sub;
 
@@ -430,6 +432,7 @@ static void ble_reset_runtime_state(void)
     s_adv_data_ms = 0;
     s_param_req_ms = 0;
     s_notify_errs = 0;
+    s_main_ntf_sub = 0;
     s_batt_sub = 0;
     s_temp_sub = 0;
     s_batt_notified = -1;
@@ -637,7 +640,7 @@ static int notify_handle(uint16_t handle, const void *data, uint16_t len)
 
 int mp_ble_notify(const void *data, uint16_t len)
 {
-    return notify_handle(s_h_main, data, len);
+    return notify_handle(s_main_ntf_sub ? s_h_main_ntf : s_h_main, data, len);
 }
 
 /* ------------------------------------------------------------------ *
@@ -678,7 +681,7 @@ static int chr_main_access(uint16_t conn_handle, uint16_t attr_handle,
             op,
             (uint8_t)(gpio_get_level(BOARD_CHARGE_DET_GPIO) ? 1 : 0),
         };
-        (void)notify_handle(s_h_main, rsp, (uint16_t)sizeof rsp);
+        (void)mp_ble_notify(rsp, (uint16_t)sizeof rsp);
         return 0;
     }
 
@@ -799,12 +802,24 @@ static int chr_pnp_access(uint16_t conn_handle, uint16_t attr_handle,
                : BLE_ATT_ERR_INSUFFICIENT_RES;
 }
 
+/* 0x3320 只用于设备向手机发 Notify，禁止读/写访问。 */
+static int chr_main_ntf_access(uint16_t conn_handle, uint16_t attr_handle,
+                               struct ble_gatt_access_ctxt *ctxt, void *arg)
+{
+    (void)conn_handle;
+    (void)attr_handle;
+    (void)ctxt;
+    (void)arg;
+    return BLE_ATT_ERR_UNLIKELY;
+}
+
 /* ------------------------------------------------------------------ *
  * GATT 表（app_att.c:63-94 / 160-204 的 16-bit 服务；128-bit EPD 推屏
  * 服务不移植——本工程不用它）
  * ------------------------------------------------------------------ */
 static const ble_uuid16_t s_uuid_svc_main = BLE_UUID16_INIT(MP_BLE_SVC_MAIN);
 static const ble_uuid16_t s_uuid_chr_main = BLE_UUID16_INIT(MP_BLE_CHR_MAIN);
+static const ble_uuid16_t s_uuid_chr_main_ntf = BLE_UUID16_INIT(MP_BLE_CHR_MAIN_NTF);
 static const ble_uuid16_t s_uuid_svc_rxtx = BLE_UUID16_INIT(MP_BLE_SVC_RXTX);
 static const ble_uuid16_t s_uuid_chr_rxtx = BLE_UUID16_INIT(MP_BLE_CHR_RXTX);
 static const ble_uuid16_t s_uuid_svc_batt = BLE_UUID16_INIT(MP_BLE_SVC_BATT);
@@ -821,6 +836,12 @@ static const struct ble_gatt_chr_def s_chrs_main[] = {
         .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP |
                  BLE_GATT_CHR_F_NOTIFY,
         .val_handle = &s_h_main,
+    },
+    {
+        .uuid = &s_uuid_chr_main_ntf.u,
+        .access_cb = chr_main_ntf_access,
+        .flags = BLE_GATT_CHR_F_NOTIFY,
+        .val_handle = &s_h_main_ntf,
     },
     {0},
 };
@@ -957,6 +978,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         ESP_LOGI(TAG, "disconnected reason=0x%x", event->disconnect.reason);
         s_connected = false;
         s_conn = BLE_HS_CONN_HANDLE_NONE;
+        s_main_ntf_sub = 0;
         s_batt_sub = 0;
         s_temp_sub = 0;
         s_batt_notified = -1;
@@ -1019,7 +1041,10 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         return 0;
 
     case BLE_GAP_EVENT_SUBSCRIBE:
-        if (event->subscribe.attr_handle == s_h_batt) {
+        if (event->subscribe.attr_handle == s_h_main_ntf) {
+            s_main_ntf_sub = event->subscribe.cur_notify ? 1 : 0;
+            ESP_LOGI(TAG, "main notify route=%s", s_main_ntf_sub ? "0x3320" : "0x331F");
+        } else if (event->subscribe.attr_handle == s_h_batt) {
             s_batt_sub = event->subscribe.cur_notify ? 1 : 0;
         } else if (event->subscribe.attr_handle == s_h_temp) {
             s_temp_sub = event->subscribe.cur_notify ? 1 : 0;
@@ -1041,6 +1066,7 @@ static void on_host_reset(int reason)
     s_connected = false;
     s_adv_on = false;
     s_conn = BLE_HS_CONN_HANDLE_NONE;
+    s_main_ntf_sub = 0;
     s_batt_sub = 0;
     s_temp_sub = 0;
     s_batt_notified = -1;

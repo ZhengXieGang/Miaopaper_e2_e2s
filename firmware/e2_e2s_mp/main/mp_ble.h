@@ -28,6 +28,7 @@
  * ------------------------------------------------------------------ */
 #define MP_BLE_SVC_MAIN 0x221F   /* 书 / 字库 / 锁图 / 设置 / 调试 */
 #define MP_BLE_CHR_MAIN 0x331F   /* Write + WriteNoRsp + Notify */
+#define MP_BLE_CHR_MAIN_NTF 0x3320 /* 独立 Notify 通道（隔离 Android API<33 同特征读写 mValue 竞态；未订阅时回退 0x331F） */
 #define MP_BLE_SVC_RXTX 0x1F10   /* 对时 */
 /* Write + WriteNoRsp + Notify。**本工程不发通知**，但 NOTIFY 属性必须保留：
  * 原版 web 的 setupRxTx() 会无条件对该特征 startNotifications()，缺 notify
