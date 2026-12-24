@@ -245,6 +245,9 @@ final class ReaderTransfer {
         int acked = 0;
         long startMs = SystemClock.elapsedRealtime();
         long lastUiMs = 0L;
+        long writeMs = 0L;
+        long waitAckMs = 0L;
+        int pktCount = 0;
 
         while (sent < total) {
             if (Thread.currentThread().isInterrupted()) {
@@ -253,7 +256,9 @@ final class ReaderTransfer {
             acked = drainBookWatermarks(s, acked, sent, chunkMax, total);
 
             if ((sent - acked) >= windowBytes) {
+                long w0 = SystemClock.elapsedRealtime();
                 acked = awaitBookWatermark(s, acked, sent, chunkMax, total, acked + 1);
+                waitAckMs += (SystemClock.elapsedRealtime() - w0);
                 continue;
             }
 
@@ -262,13 +267,18 @@ final class ReaderTransfer {
             byte[] pkt = new byte[1 + take];
             pkt[0] = (byte) OP_BOOK_DATA;
             System.arraycopy(data, sent, pkt, 1, take);
+            long t0 = SystemClock.elapsedRealtime();
             s.writeMain(pkt, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE);
+            writeMs += (SystemClock.elapsedRealtime() - t0);
+            pktCount++;
             sent += take;
 
             if (halfDuplex && ((sent / 256) > (prevSent / 256))) {
                 // 等待旧固件跨过 256 B 境界回传 4 B 水位后再发下一包，避免 mValue 读写碰撞
                 int targetMin = (sent / 256) * 256;
+                long w0 = SystemClock.elapsedRealtime();
                 acked = awaitBookWatermark(s, acked, sent, chunkMax, total, targetMin);
+                waitAckMs += (SystemClock.elapsedRealtime() - w0);
             }
 
             long now = SystemClock.elapsedRealtime();
@@ -283,7 +293,8 @@ final class ReaderTransfer {
         }
 
         // 等待末尾几包被固件写入完成（最多 1.5 s），最终以 0x12 返回为准。
-        long drainEnd = SystemClock.elapsedRealtime() + 1_500;
+        long drainStart = SystemClock.elapsedRealtime();
+        long drainEnd = drainStart + 1_500;
         while (acked < total) {
             long rem = drainEnd - SystemClock.elapsedRealtime();
             if (rem <= 0) break;
@@ -298,10 +309,14 @@ final class ReaderTransfer {
                 acked = w;
             }
         }
+        waitAckMs += (SystemClock.elapsedRealtime() - drainStart);
         long elapsedMs = Math.max(100L, SystemClock.elapsedRealtime() - startMs);
         float avgKbps = (total / 1024f) / (elapsedMs / 1000f);
-        AppLog.i(TAG, String.format(Locale.US, "传书流发送结束 total=%d B acked=%d 耗时=%.2f s 均速=%.1f KB/s",
-                total, acked, elapsedMs / 1000f, avgKbps));
+        float avgWriteMs = pktCount > 0 ? (float) writeMs / pktCount : 0f;
+        AppLog.i(TAG, String.format(Locale.US,
+                "传书流发送结束 total=%d B acked=%d 耗时=%.2f s 均速=%.1f KB/s pkts=%d avgWriteMs=%.2f waitAckMs=%d phy=%d/%d dedicatedNotify=%s halfDuplex=%s",
+                total, acked, elapsedMs / 1000f, avgKbps, pktCount, avgWriteMs, waitAckMs,
+                s.txPhy, s.rxPhy, !s.sharedNotifyChr, halfDuplex));
     }
 
     private static int awaitBookWatermark(Session s, int curAcked, int sent, int chunkMax,
@@ -499,6 +514,7 @@ final class ReaderTransfer {
     private static final class Session {
         private enum Stage { CONNECT, DISCOVER, MTU, CCCD, WRITE }
 
+        private final Object notifyLock = new Object();
         private final ArrayDeque<byte[]> notifies = new ArrayDeque<>();
         private BluetoothGatt gatt;
         private BluetoothGattCharacteristic mainChr;
@@ -507,10 +523,13 @@ final class ReaderTransfer {
         BluetoothGattCharacteristic rxtxChr;
         private Stage pending;
         private long deadline;
-        private IOException failure;
-        private boolean closed;
+        private volatile IOException failure;
+        private volatile boolean closed;
         private boolean connected;
         private boolean disconnectedAck;
+        private boolean phyUpdated;
+        volatile int txPhy = 1;
+        volatile int rxPhy = 1;
         int mtu = 23;
 
         void connect(Context context, BluetoothDevice device,
@@ -553,13 +572,30 @@ final class ReaderTransfer {
                 }
                 perform(Stage.CCCD, IO_TIMEOUT_MS, () -> writeCccd(cccd));
                 gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH);
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            }
+            // 串行化链路协商：先留 120 ms 让连接间隔更新发出，再请求 2M PHY 并等待最多 300 ms，避免 LLCP 碰撞。
+            sleepInterruptedly(120L);
+            synchronized (this) {
+                checkLive();
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && gatt != null) {
+                    phyUpdated = false;
                     gatt.setPreferredPhy(BluetoothDevice.PHY_LE_2M_MASK,
                             BluetoothDevice.PHY_LE_2M_MASK,
                             BluetoothDevice.PHY_OPTION_NO_PREFERRED);
+                    long phyEnd = SystemClock.elapsedRealtime() + 300L;
+                    while (!phyUpdated && failure == null && !closed) {
+                        long rem = phyEnd - SystemClock.elapsedRealtime();
+                        if (rem <= 0L) break;
+                        try {
+                            wait(rem);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new InterruptedIOException("已取消");
+                        }
+                    }
                 }
                 AppLog.i(TAG, "传输 GATT 就绪 mtu=" + mtu + " rxtx=" + (rxtxChr != null)
-                        + " dedicatedNotify=" + (!sharedNotifyChr));
+                        + " dedicatedNotify=" + (!sharedNotifyChr) + " phy=" + txPhy + "/" + rxPhy);
             }
         }
 
@@ -619,33 +655,44 @@ final class ReaderTransfer {
                     () -> writeChr(rxtxChr, payload, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE));
         }
 
-        synchronized void clearNotifications() {
-            notifies.clear();
-        }
-
-        synchronized byte[] pollNotify(int expectedOp) throws IOException {
-            checkLive();
-            while (!notifies.isEmpty()) {
-                byte[] p = notifies.pollFirst();
-                if (p != null && p.length > 0 && (p[0] & 0xFF) == expectedOp) {
-                    return p;
-                }
+        void clearNotifications() {
+            synchronized (notifyLock) {
+                notifies.clear();
             }
-            return null;
         }
 
-        synchronized byte[] awaitNotify(int expectedOp, long timeoutMs) throws IOException {
+        byte[] pollNotify(int expectedOp) throws IOException {
+            checkLive();
+            synchronized (notifyLock) {
+                while (!notifies.isEmpty()) {
+                    byte[] p = notifies.pollFirst();
+                    if (p != null && p.length > 0 && (p[0] & 0xFF) == expectedOp) {
+                        return p;
+                    }
+                }
+                return null;
+            }
+        }
+
+        byte[] awaitNotify(int expectedOp, long timeoutMs) throws IOException {
             long end = SystemClock.elapsedRealtime() + timeoutMs;
-            while (true) {
-                byte[] hit = pollNotify(expectedOp);
-                if (hit != null) return hit;
-                long rem = end - SystemClock.elapsedRealtime();
-                if (rem <= 0) return null;
-                try {
-                    wait(rem);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    throw new InterruptedIOException("已取消");
+            synchronized (notifyLock) {
+                while (true) {
+                    checkLive();
+                    while (!notifies.isEmpty()) {
+                        byte[] p = notifies.pollFirst();
+                        if (p != null && p.length > 0 && (p[0] & 0xFF) == expectedOp) {
+                            return p;
+                        }
+                    }
+                    long rem = end - SystemClock.elapsedRealtime();
+                    if (rem <= 0) return null;
+                    try {
+                        notifyLock.wait(rem);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new InterruptedIOException("已取消");
+                    }
                 }
             }
         }
@@ -699,6 +746,9 @@ final class ReaderTransfer {
             if (failure == null) failure = e;
             pending = null;
             notifyAll();
+            synchronized (notifyLock) {
+                notifyLock.notifyAll();
+            }
         }
 
         @SuppressWarnings("deprecation")
@@ -729,6 +779,9 @@ final class ReaderTransfer {
                 pending = null;
                 toClose = gatt;
                 notifyAll();
+                synchronized (notifyLock) {
+                    notifyLock.notifyAll();
+                }
                 if (toClose != null && connected) {
                     try {
                         toClose.disconnect();
@@ -804,6 +857,19 @@ final class ReaderTransfer {
             }
 
             @Override
+            public void onPhyUpdate(BluetoothGatt g, int tx, int rx, int status) {
+                synchronized (Session.this) {
+                    if (status == BluetoothGatt.GATT_SUCCESS) {
+                        txPhy = tx;
+                        rxPhy = rx;
+                    }
+                    phyUpdated = true;
+                    AppLog.i(TAG, "传输 PHY 更新 status=" + status + " tx=" + tx + " rx=" + rx);
+                    Session.this.notifyAll();
+                }
+            }
+
+            @Override
             public void onCharacteristicWrite(BluetoothGatt g, BluetoothGattCharacteristic c, int status) {
                 synchronized (Session.this) {
                     finish(Stage.WRITE, status);
@@ -825,9 +891,9 @@ final class ReaderTransfer {
             }
 
             private void pushNotify(byte[] raw) {
-                synchronized (Session.this) {
+                synchronized (notifyLock) {
                     notifies.addLast(Arrays.copyOf(raw, raw.length));
-                    Session.this.notifyAll();
+                    notifyLock.notifyAll();
                 }
             }
         };

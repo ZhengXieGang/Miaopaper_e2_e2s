@@ -360,6 +360,9 @@ final class ReaderOtaFlasher {
         int nextLogPct = 25;
         long lastUiMs = 0L;
         long startMs = SystemClock.elapsedRealtime();
+        long writeMs = 0L;
+        long waitAckMs = 0L;
+        int pktCount = 0;
         boolean halfDuplex = (Build.VERSION.SDK_INT < 33 && session.sharedNotifyChr);
         int peerNotifyStep = (windowBytes >= 8192) ? 2048 : 1024;
         AppLog.i(TAG, "OTA 流控参数 chunkMax=" + chunkMax + " windowBytes=" + windowBytes
@@ -411,7 +414,10 @@ final class ReaderOtaFlasher {
                 pkt[2] = (byte) ((sent >>> 8) & 0xFF);
                 pkt[3] = (byte) (sent & 0xFF);
                 System.arraycopy(firmware, sent, pkt, 4, take);
+                long t0 = SystemClock.elapsedRealtime();
                 session.writePacket(pkt, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE);
+                writeMs += (SystemClock.elapsedRealtime() - t0);
+                pktCount++;
                 sent += take;
 
                 long now = SystemClock.elapsedRealtime();
@@ -434,7 +440,8 @@ final class ReaderOtaFlasher {
 
             if (needHalfDuplexWait || sent >= total || (sent - acked) >= windowBytes) {
                 // 窗口满、等待末尾水位或半双工跨步等待：阻塞等待下一条合法 0x52 通知。
-                long waitDeadline = SystemClock.elapsedRealtime() + WINDOW_WAIT_TIMEOUT_MS;
+                long waitStart = SystemClock.elapsedRealtime();
+                long waitDeadline = waitStart + WINDOW_WAIT_TIMEOUT_MS;
                 int[] parsed = null;
                 while (true) {
                     long rem = waitDeadline - SystemClock.elapsedRealtime();
@@ -444,6 +451,7 @@ final class ReaderOtaFlasher {
                     parsed = parseDataNotify(ntf, total);
                     if (parsed != null) break;
                 }
+                waitAckMs += (SystemClock.elapsedRealtime() - waitStart);
                 if (parsed == null) {
                     retries++;
                     AppLog.w(TAG, "窗口等待超时 sent=" + sent + " acked=" + acked + " -> 重发 (retry " + retries + ")");
@@ -476,9 +484,11 @@ final class ReaderOtaFlasher {
         }
         long totalMs = Math.max(100L, SystemClock.elapsedRealtime() - startMs);
         float avgKbps = (total / 1024f) / (totalMs / 1000f);
+        float avgWriteMs = pktCount > 0 ? (float) writeMs / pktCount : 0f;
         AppLog.i(TAG, String.format(Locale.US,
-                "OTA 数据流发送完成 total=%d B 耗时=%.2f s 均速=%.1f KB/s retries=%d",
-                total, totalMs / 1000f, avgKbps, retries));
+                "OTA 数据流发送完成 total=%d B 耗时=%.2f s 均速=%.1f KB/s retries=%d pkts=%d avgWriteMs=%.2f waitAckMs=%d phy=%d/%d dedicatedNotify=%s halfDuplex=%s",
+                total, totalMs / 1000f, avgKbps, retries, pktCount, avgWriteMs, waitAckMs,
+                session.txPhy, session.rxPhy, !session.sharedNotifyChr, halfDuplex));
         listener.onStage("传输固件", String.format("%d / %d KB", (total + 1023) / 1024, (total + 1023) / 1024), 1f);
     }
 
@@ -621,6 +631,7 @@ final class ReaderOtaFlasher {
     private static final class Session {
         private enum Stage { CONNECT, DISCOVER, MTU, CCCD, WRITE }
 
+        private final Object notifyLock = new Object();
         private final ArrayDeque<byte[]> notifies = new ArrayDeque<>();
         private BluetoothGatt gatt;
         private BluetoothGattCharacteristic mainChr;
@@ -628,10 +639,13 @@ final class ReaderOtaFlasher {
         boolean sharedNotifyChr;
         private Stage pending;
         private long deadline;
-        private IOException failure;
-        private boolean closed;
+        private volatile IOException failure;
+        private volatile boolean closed;
         private boolean connected;
         private boolean disconnectedAck;
+        private boolean phyUpdated;
+        volatile int txPhy = 1;
+        volatile int rxPhy = 1;
         int mtu = 23;
 
         void connect(Context context, BluetoothDevice device,
@@ -670,12 +684,30 @@ final class ReaderOtaFlasher {
                 }
                 perform(Stage.CCCD, IO_TIMEOUT_MS, () -> writeCccd(cccd));
                 gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH);
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            }
+            // 串行化链路协商：先留 120 ms 让连接间隔更新发出，再请求 2M PHY 并等待最多 300 ms，避免 LLCP 碰撞。
+            sleepInterruptedly(120L);
+            synchronized (this) {
+                checkLive();
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && gatt != null) {
+                    phyUpdated = false;
                     gatt.setPreferredPhy(BluetoothDevice.PHY_LE_2M_MASK,
                             BluetoothDevice.PHY_LE_2M_MASK,
                             BluetoothDevice.PHY_OPTION_NO_PREFERRED);
+                    long phyEnd = SystemClock.elapsedRealtime() + 300L;
+                    while (!phyUpdated && failure == null && !closed) {
+                        long rem = phyEnd - SystemClock.elapsedRealtime();
+                        if (rem <= 0L) break;
+                        try {
+                            wait(rem);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new InterruptedIOException("已取消");
+                        }
+                    }
                 }
-                AppLog.i(TAG, "OTA GATT 就绪 mtu=" + mtu + " dedicatedNotify=" + (!sharedNotifyChr));
+                AppLog.i(TAG, "OTA GATT 就绪 mtu=" + mtu + " dedicatedNotify=" + (!sharedNotifyChr)
+                        + " phy=" + txPhy + "/" + rxPhy);
             }
         }
 
@@ -731,37 +763,46 @@ final class ReaderOtaFlasher {
             perform(Stage.WRITE, IO_TIMEOUT_MS, () -> writeChr(payload, writeType));
         }
 
-        synchronized void clearNotifications() {
-            notifies.clear();
-        }
-
-        synchronized byte[] pollNotify(int expectedOp) throws IOException {
-            checkLive();
-            while (!notifies.isEmpty()) {
-                byte[] p = notifies.pollFirst();
-                if (p != null && p.length > 0 && (p[0] & 0xFF) == expectedOp) {
-                    return p;
-                }
+        void clearNotifications() {
+            synchronized (notifyLock) {
+                notifies.clear();
             }
-            return null;
         }
 
-        synchronized byte[] awaitNotify(int expectedOp, long timeoutMs) throws IOException {
+        byte[] pollNotify(int expectedOp) throws IOException {
+            checkLive();
+            synchronized (notifyLock) {
+                while (!notifies.isEmpty()) {
+                    byte[] p = notifies.pollFirst();
+                    if (p != null && p.length > 0 && (p[0] & 0xFF) == expectedOp) {
+                        return p;
+                    }
+                }
+                return null;
+            }
+        }
+
+        byte[] awaitNotify(int expectedOp, long timeoutMs) throws IOException {
             long end = SystemClock.elapsedRealtime() + timeoutMs;
-            while (true) {
-                byte[] hit = pollNotify(expectedOp);
-                if (hit != null) {
-                    return hit;
-                }
-                long rem = end - SystemClock.elapsedRealtime();
-                if (rem <= 0) {
-                    return null;
-                }
-                try {
-                    wait(rem);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    throw new InterruptedIOException("已取消");
+            synchronized (notifyLock) {
+                while (true) {
+                    checkLive();
+                    while (!notifies.isEmpty()) {
+                        byte[] p = notifies.pollFirst();
+                        if (p != null && p.length > 0 && (p[0] & 0xFF) == expectedOp) {
+                            return p;
+                        }
+                    }
+                    long rem = end - SystemClock.elapsedRealtime();
+                    if (rem <= 0) {
+                        return null;
+                    }
+                    try {
+                        notifyLock.wait(rem);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new InterruptedIOException("已取消");
+                    }
                 }
             }
         }
@@ -817,6 +858,9 @@ final class ReaderOtaFlasher {
             }
             pending = null;
             notifyAll();
+            synchronized (notifyLock) {
+                notifyLock.notifyAll();
+            }
         }
 
         @SuppressWarnings("deprecation")
@@ -847,6 +891,9 @@ final class ReaderOtaFlasher {
                 pending = null;
                 toClose = gatt;
                 notifyAll();
+                synchronized (notifyLock) {
+                    notifyLock.notifyAll();
+                }
                 if (toClose != null && connected) {
                     try {
                         toClose.disconnect();
@@ -922,6 +969,19 @@ final class ReaderOtaFlasher {
             }
 
             @Override
+            public void onPhyUpdate(BluetoothGatt g, int tx, int rx, int status) {
+                synchronized (Session.this) {
+                    if (status == BluetoothGatt.GATT_SUCCESS) {
+                        txPhy = tx;
+                        rxPhy = rx;
+                    }
+                    phyUpdated = true;
+                    AppLog.i(TAG, "OTA PHY 更新 status=" + status + " tx=" + tx + " rx=" + rx);
+                    Session.this.notifyAll();
+                }
+            }
+
+            @Override
             public void onCharacteristicWrite(BluetoothGatt g, BluetoothGattCharacteristic c, int status) {
                 synchronized (Session.this) {
                     finish(Stage.WRITE, status);
@@ -947,9 +1007,9 @@ final class ReaderOtaFlasher {
             }
 
             private void pushNotify(byte[] raw) {
-                synchronized (Session.this) {
+                synchronized (notifyLock) {
                     notifies.addLast(Arrays.copyOf(raw, raw.length));
-                    Session.this.notifyAll();
+                    notifyLock.notifyAll();
                 }
             }
         };

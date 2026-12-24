@@ -114,7 +114,7 @@ import kotlin.math.roundToInt
 private const val MAX_IMAGE = 0x1F0000
 private const val PERM_REQ = 1
 
-private val SUPPORTED_BLE_NAMES = setOf("Paperang_E2", "Paperang_E2S", "MPP_E2S")
+private val SUPPORTED_BLE_NAMES = setOf("Paperang_E2", "Paperang_E2S", "Miaopaper", "MPP_E2S")
 
 private enum class AppTab(val label: String) {
     FLASH("刷机"),
@@ -132,7 +132,7 @@ private enum class DeviceModel {
 private fun resolveDeviceModel(name: String): DeviceModel? = when {
     name == "Paperang_E2" -> DeviceModel.E2
     name == "Paperang_E2S" -> DeviceModel.E2S
-    name == "MPP_E2S" || name.startsWith("MPP_") -> DeviceModel.READER
+    name == "Miaopaper" || name == "MPP_E2S" || name.startsWith("MPP_") -> DeviceModel.READER
     else -> null
 }
 
