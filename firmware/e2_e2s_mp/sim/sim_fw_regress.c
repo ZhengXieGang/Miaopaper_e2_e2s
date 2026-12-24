@@ -667,6 +667,61 @@ static void test_t03_ebook_toc_read_lifecycle(void)
     CHECK_EQ_U(sim_hal_ble_tx_count(), 1u);
     CHECK_EQ_U(sim_hal_ble_tx_at(0)->data[1], MP_ST_OK);
     CHECK_EQ_U(mp_store_count_done(), 1u);
+
+    /* 7) 验证传书动态水位步进：未订阅 0x3320 按 1024 B 回报，已订阅按 2048 B 回报（通知数减半且末包必发 total） */
+    {
+        static uint8_t big_book[5000];
+        memset(big_book, 'A', sizeof(big_book));
+        big_book[sizeof(big_book) - 1u] = '\n';
+
+        sim_hal_ble_set_dedicated_notify(false);
+        uint8_t begin_c[] = {6, 'S', 't', 'e', 'p', '0', '1',
+                             0, (uint8_t)(sizeof(big_book) >> 8), (uint8_t)(sizeof(big_book) & 0xFFu),
+                             MP_ENC_ASCII};
+        sim_hal_ble_clear_tx();
+        ble_send(MP_OP_BOOK_BEGIN, begin_c, (uint8_t)sizeof(begin_c));
+        CHECK_EQ_U(sim_hal_ble_tx_at(0)->data[1], MP_ST_OK);
+        sim_hal_ble_clear_tx();
+        for (uint32_t off = 0; off < sizeof(big_book);) {
+            uint32_t take = sizeof(big_book) - off;
+            if (take > 200u) {
+                take = 200u;
+            }
+            ble_send(MP_OP_BOOK_DATA, big_book + off, (uint8_t)take);
+            off += take;
+        }
+        size_t ntf_compat = sim_hal_ble_tx_count();
+        CHECK_EQ_U(ntf_compat, 5u); /* 5000 B 按 1024 B 步进: 1200/2200/3200/4200/5000 */
+        const sim_ble_pkt_t *lc = sim_hal_ble_tx_at(ntf_compat - 1u);
+        CHECK_EQ_U(((uint32_t)lc->data[1] << 16) | ((uint32_t)lc->data[2] << 8) | lc->data[3],
+                   (uint32_t)sizeof(big_book));
+        ble_send(MP_OP_BOOK_END, NULL, 0);
+
+        sim_hal_ble_set_dedicated_notify(true);
+        uint8_t begin_d[] = {6, 'S', 't', 'e', 'p', '0', '2',
+                             0, (uint8_t)(sizeof(big_book) >> 8), (uint8_t)(sizeof(big_book) & 0xFFu),
+                             MP_ENC_ASCII};
+        sim_hal_ble_clear_tx();
+        ble_send(MP_OP_BOOK_BEGIN, begin_d, (uint8_t)sizeof(begin_d));
+        CHECK_EQ_U(sim_hal_ble_tx_at(0)->data[1], MP_ST_OK);
+        sim_hal_ble_clear_tx();
+        for (uint32_t off = 0; off < sizeof(big_book);) {
+            uint32_t take = sizeof(big_book) - off;
+            if (take > 200u) {
+                take = 200u;
+            }
+            ble_send(MP_OP_BOOK_DATA, big_book + off, (uint8_t)take);
+            off += take;
+        }
+        size_t ntf_ded = sim_hal_ble_tx_count();
+        CHECK_EQ_U(ntf_ded, 3u); /* 5000 B 按 2048 B 步进: 2200/4200/5000 */
+        const sim_ble_pkt_t *ld = sim_hal_ble_tx_at(ntf_ded - 1u);
+        CHECK_EQ_U(((uint32_t)ld->data[1] << 16) | ((uint32_t)ld->data[2] << 8) | ld->data[3],
+                   (uint32_t)sizeof(big_book));
+        ble_send(MP_OP_BOOK_END, NULL, 0);
+        sim_hal_ble_set_dedicated_notify(false);
+    }
+
     CHECK_EQ_U(sim_hal_display_padding_violations(), 0u);
     sim_hal_shutdown();
 }

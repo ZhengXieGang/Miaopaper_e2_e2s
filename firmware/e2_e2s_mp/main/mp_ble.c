@@ -3,7 +3,7 @@
  * 这一层只做**传输**，不做业务语义。分工见 PORT_SPEC §10.1 与 mp_app.h:103-106：
  *
  *   本文件：GATT 服务/特征（0x221F/0x331F、0x1F10/0x1F1F、0x180F/0x2A19、
- *           0x181A/0x2A1F、0x180A/0x2A50）、广播（MPP_E2S + 0x181A Service
+ *           0x181A/0x2A1F、0x180A/0x2A50）、广播（Miaopaper + 0x181A Service
  *           Data）、MTU/连接参数、收包队列、通知、0xDD 对时解析、
  *           0x42-0x44 的充电脚电平回包。
  *   mp_app.c：0x10..0x44 的业务语义（BEGIN/DATA/END/ABORT、字库/锁图/
@@ -19,7 +19,7 @@
  * 每 256 次才 warn 一行）。"不刷屏"与"回调不阻塞"都是硬要求。
  *
  * 安全边界：
- *   - 广播名固定 "MPP_E2S"，**不含 MAC/SN/efuse**；Service Data 的 MAC6 字段
+ *   - 广播名固定 "Miaopaper"，**不含 MAC/SN/efuse**；Service Data 的 MAC6 字段
  *     恒 0（字段保留只为 18 B 结构不变）。日志也不打地址。
  *   - No_Security：不配对、不绑定、不写 NVS（CONFIG_BT_NIMBLE_NVS_PERSIST=n）。
  *   - 本文件是只读 mp_settings 的唯一允许点（PORT_SPEC §10.1 例外 2）。
@@ -86,9 +86,9 @@ static const char *TAG = "mp_ble";
 #define MP_BLE_OP_MIN MP_OP_BOOK_BEGIN /* 0x10：路由下界（ble.c:195） */
 #define MP_BLE_OP_MAX MP_OP_PC1_HIZ    /* 0x44：路由上界 */
 
-/* 连接参数：上传态 7.5–15 ms（兼容 Android CONNECTION_PRIORITY_HIGH 11.25–15 ms）/ latency 0；
+/* 连接参数：上传态 11.25–15 ms（合规 Android BTM_BLE_CONN_INT_MIN_LIMIT 与 iOS 规范）/ latency 0；
  * 空闲连接态 50–75 ms / latency 4，兼顾响应与省电。 */
-#define MP_BLE_CONN_ITVL_MIN 6
+#define MP_BLE_CONN_ITVL_MIN 9
 #define MP_BLE_CONN_ITVL_MAX 12
 #define MP_BLE_IDLE_ITVL_MIN 40
 #define MP_BLE_IDLE_ITVL_MAX 60
@@ -105,7 +105,7 @@ static const char *TAG = "mp_ble";
 #define MP_BLE_CTRL_GPIO 3
 
 /* GAP Device Name 特征值 = "ESL"（app_att.c:58，照抄；web 不读它）。
- * 广播/扫描响应名是 mp_ble.h 的 MP_BLE_NAME（"MPP_E2S"）。 */
+ * 广播/扫描响应名是 mp_ble.h 的 MP_BLE_NAME（"Miaopaper"）。 */
 #define MP_BLE_GAP_NAME "ESL"
 
 /* PnP ID：app_att.c:60 的 my_PnPtrs 原样。 */
@@ -181,6 +181,14 @@ static uint8_t s_adv_svc_data[2 + MP_BLE_ADV_SVC_PAYLOAD];
 static volatile uint8_t s_main_ntf_sub; /* 0x3320 订阅态：1=独立通道，0=兼容回退 0x331F */
 static volatile uint8_t s_batt_sub;
 static volatile uint8_t s_temp_sub;
+
+/* 当前连接链路协商态（避免重复 LLCP 协商碰撞，并在上传期间自动纠偏慢间隔）。 */
+static uint16_t s_conn_itvl;
+static uint16_t s_conn_latency;
+static uint16_t s_dle_tx;
+static uint16_t s_dle_rx;
+static uint8_t s_tx_phy;
+static uint8_t s_rx_phy;
 
 /* 0x2A19/0x2A1F 的通知节流：值变化或每 60 s 一次（§7.6）。断开时复位，
  * 保证重连后第一次 publish 一定会发（"连接后一次"）。 */
@@ -338,8 +346,8 @@ static void adv_payload_build(void)
 /* 写广播数据 + 扫描响应名。调用者必须持有 s_adv_mtx。 */
 static int adv_set_fields(void)
 {
-    /* 主广播包直接携带 Flags(3 B) + 完整设备名 "MPP_E2S"(9 B) + 0x181A Service Data(17 B)
-     * = 29 B（≤31 B 上限），手机端即便被动扫描或漏收 Scan Response 也能一帧识别。 */
+    /* 主广播包直接携带 Flags(3 B) + 完整设备名 "Miaopaper"(11 B) + 0x181A Service Data(17 B)
+     * = 31 B（恰好满 31 B 上限），手机端即便被动扫描或漏收 Scan Response 也能一帧识别。 */
     struct ble_hs_adv_fields f;
     memset(&f, 0, sizeof f);
     f.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
@@ -435,6 +443,12 @@ static void ble_reset_runtime_state(void)
     s_main_ntf_sub = 0;
     s_batt_sub = 0;
     s_temp_sub = 0;
+    s_conn_itvl = 0;
+    s_conn_latency = 0;
+    s_dle_tx = 0;
+    s_dle_rx = 0;
+    s_tx_phy = 0;
+    s_rx_phy = 0;
     s_batt_notified = -1;
     s_batt_notify_ms = 0;
     s_temp_notified = 0x7FFF;
@@ -519,24 +533,28 @@ static void request_fast_params(bool force)
     }
 }
 
-/* 主动协商 251 B 数据包扩展（DLE）与 2M PHY，突破 27 B 默认空中载荷瓶颈。 */
+/* 主动协商 251 B 数据包扩展（DLE）与 2M PHY，仅在尚未达到目标值时发起，避免无谓 LLCP 碰撞。 */
 static void request_high_throughput_link(void)
 {
     if (!s_connected || s_conn == BLE_HS_CONN_HANDLE_NONE) {
         return;
     }
-    int dl_rc = ble_gap_set_data_len(s_conn, MP_BLE_DLE_TX_OCTETS,
-                                     MP_BLE_DLE_TX_TIME_US);
-    if (dl_rc != 0 && dl_rc != BLE_HS_ENOTSUP) {
-        ESP_LOGD(TAG, "set data len rc=%d", dl_rc);
+    if (s_dle_tx < MP_BLE_DLE_TX_OCTETS || s_dle_rx < MP_BLE_DLE_TX_OCTETS) {
+        int dl_rc = ble_gap_set_data_len(s_conn, MP_BLE_DLE_TX_OCTETS,
+                                         MP_BLE_DLE_TX_TIME_US);
+        if (dl_rc != 0 && dl_rc != BLE_HS_ENOTSUP) {
+            ESP_LOGD(TAG, "set data len rc=%d", dl_rc);
+        }
     }
 #if MYNEWT_VAL(BLE_LL_CFG_FEAT_LE_2M_PHY)
-    int phy_rc = ble_gap_set_prefered_le_phy(s_conn,
-                                             BLE_GAP_LE_PHY_2M_MASK,
-                                             BLE_GAP_LE_PHY_2M_MASK,
-                                             BLE_GAP_LE_PHY_CODED_ANY);
-    if (phy_rc != 0 && phy_rc != BLE_HS_ENOTSUP) {
-        ESP_LOGD(TAG, "set 2M phy rc=%d", phy_rc);
+    if (s_tx_phy != BLE_GAP_LE_PHY_2M || s_rx_phy != BLE_GAP_LE_PHY_2M) {
+        int phy_rc = ble_gap_set_prefered_le_phy(s_conn,
+                                                 BLE_GAP_LE_PHY_2M_MASK,
+                                                 BLE_GAP_LE_PHY_2M_MASK,
+                                                 BLE_GAP_LE_PHY_CODED_ANY);
+        if (phy_rc != 0 && phy_rc != BLE_HS_ENOTSUP) {
+            ESP_LOGD(TAG, "set 2M phy rc=%d", phy_rc);
+        }
     }
 #endif
 }
@@ -957,11 +975,22 @@ static int gap_event(struct ble_gap_event *event, void *arg)
             /* 连接建立时控制器已停止可连接广播；不改 s_adv_wanted。 */
             s_adv_on = false;
             s_param_req_ms = 0;
+            s_conn_itvl = 0;
+            s_conn_latency = 0;
+            s_dle_tx = 0;
+            s_dle_rx = 0;
+            s_tx_phy = 0;
+            s_rx_phy = 0;
             ble_apply_tx_power();
-            ESP_LOGI(TAG, "connected");
-            request_fast_params(true);
-            request_high_throughput_link();
-            exchange_mtu_best_effort();
+            /* 建链 0 ms 不抢发连接参数/DLE/PHY 协商，避免与手机 discoverServices() 碰撞；
+             * 仅记录初始参数，待上传开始或对端完成服务发现后再按需协商。 */
+            struct ble_gap_conn_desc d;
+            if (ble_gap_conn_find(s_conn, &d) == 0) {
+                s_conn_itvl = d.conn_itvl;
+                s_conn_latency = d.conn_latency;
+            }
+            ESP_LOGI(TAG, "connected itvl=%u latency=%u",
+                     (unsigned)s_conn_itvl, (unsigned)s_conn_latency);
             if (s_conn_cb != NULL) {
                 s_conn_cb(1);
             }
@@ -981,6 +1010,12 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         s_main_ntf_sub = 0;
         s_batt_sub = 0;
         s_temp_sub = 0;
+        s_conn_itvl = 0;
+        s_conn_latency = 0;
+        s_dle_tx = 0;
+        s_dle_rx = 0;
+        s_tx_phy = 0;
+        s_rx_phy = 0;
         s_batt_notified = -1;
         s_batt_notify_ms = 0;
         s_temp_notified = 0x7FFF;
@@ -1013,8 +1048,15 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         if (event->conn_update.status == 0) {
             struct ble_gap_conn_desc d;
             if (ble_gap_conn_find(event->conn_update.conn_handle, &d) == 0) {
+                s_conn_itvl = d.conn_itvl;
+                s_conn_latency = d.conn_latency;
                 ESP_LOGI(TAG, "conn params updated: itvl=%u latency=%u",
                          (unsigned)d.conn_itvl, (unsigned)d.conn_latency);
+                /* 上传态下若手机或协商仍停留在慢间隔/高延迟，自动纠偏拉回高速档。 */
+                if (s_upload != 0 &&
+                    (d.conn_itvl > MP_BLE_CONN_ITVL_MAX || d.conn_latency != 0)) {
+                    request_fast_params(false);
+                }
             }
         } else {
             ESP_LOGD(TAG, "conn update failed status=%d",
@@ -1023,12 +1065,17 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         return 0;
 
     case BLE_GAP_EVENT_DATA_LEN_CHG:
+        s_dle_tx = event->data_len_chg.max_tx_octets;
+        s_dle_rx = event->data_len_chg.max_rx_octets;
         ESP_LOGI(TAG, "dle updated: tx=%u rx=%u",
-                 (unsigned)event->data_len_chg.max_tx_octets,
-                 (unsigned)event->data_len_chg.max_rx_octets);
+                 (unsigned)s_dle_tx, (unsigned)s_dle_rx);
         return 0;
 
     case BLE_GAP_EVENT_PHY_UPDATE_COMPLETE:
+        if (event->phy_updated.status == 0) {
+            s_tx_phy = event->phy_updated.tx_phy;
+            s_rx_phy = event->phy_updated.rx_phy;
+        }
         ESP_LOGI(TAG, "phy updated: status=%d tx=%u rx=%u",
                  event->phy_updated.status,
                  (unsigned)event->phy_updated.tx_phy,
@@ -1069,6 +1116,12 @@ static void on_host_reset(int reason)
     s_main_ntf_sub = 0;
     s_batt_sub = 0;
     s_temp_sub = 0;
+    s_conn_itvl = 0;
+    s_conn_latency = 0;
+    s_dle_tx = 0;
+    s_dle_rx = 0;
+    s_tx_phy = 0;
+    s_rx_phy = 0;
     s_batt_notified = -1;
     s_batt_notify_ms = 0;
     s_temp_notified = 0x7FFF;
@@ -1087,6 +1140,12 @@ static void on_host_sync(void)
     int rc = ble_hs_id_infer_auto(0, &s_addr_type);
     if (rc != 0) {
         s_addr_type = BLE_OWN_ADDR_PUBLIC;
+    }
+    /* 设置控制器全局默认 DLE 为 251 B / 2120 us，使所有新连接默认免分片传输。 */
+    int dl_rc = ble_gap_write_sugg_def_data_len(MP_BLE_DLE_TX_OCTETS,
+                                                MP_BLE_DLE_TX_TIME_US);
+    if (dl_rc != 0 && dl_rc != BLE_HS_ENOTSUP) {
+        ESP_LOGW(TAG, "sugg def data len rc=%d", dl_rc);
     }
     s_synced = true;
     adv_apply();
@@ -1365,6 +1424,12 @@ uint16_t mp_ble_mtu(void)
         }
     }
     return MP_BLE_MTU_MIN;
+}
+
+uint16_t mp_ble_notify_step(void)
+{
+    return s_main_ntf_sub ? (uint16_t)MP_BLE_NOTIFY_STEP_DEDICATED
+                          : (uint16_t)MP_BLE_NOTIFY_STEP_COMPAT;
 }
 
 uint8_t mp_ble_req_get(mp_ble_req_t *out, uint32_t timeout_ms)

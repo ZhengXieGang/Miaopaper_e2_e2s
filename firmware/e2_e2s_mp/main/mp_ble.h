@@ -12,8 +12,8 @@
  *   - 通知（notify）由 mp_ble_notify() 在任意任务调用，内部串行化。
  *
  * 安全边界：
- *   - 广播名固定 "MPP_E2S"（web 只按 namePrefix "MPP" 过滤，web:280-285，
- *     不解析后缀）；**不含 MAC/SN/efuse 任何片段**，日志也不打。
+ *   - 广播名固定 "Miaopaper"（不含 MAC/SN/efuse 任何片段，日志也不打；
+ *     App 与网页端同时兼容旧版 "MPP_E2S"）。
  *   - 广播 Service Data 的 MAC6 字段填 0（字段保留是为了兼容参考的 18 B 结构，
  *     不填真实地址）。
  *
@@ -42,8 +42,8 @@
 #define MP_BLE_CHR_PNP 0x2A50    /* PnP ID，7 B，内容同 app_att.c:60 */
 
 /* 广播与扫描响应设备名（固定，不含身份信息）。 */
-#define MP_BLE_NAME "MPP_E2S"
-#define MP_BLE_NAME_LEN 7
+#define MP_BLE_NAME "Miaopaper"
+#define MP_BLE_NAME_LEN 9
 
 #define MP_BLE_MTU_REQ 247          /* ble.c:34 BLE_ATT_MTU_REQ */
 #define MP_BLE_PKT_MAX 244          /* MTU-3：单次 ATT 载荷上限 */
@@ -56,7 +56,9 @@
                                      * web 固定按 160 步进（web:538/551），所以除最后
                                      * 一块外必须回满 160；需要 MTU>=166。 */
 #define MP_BLE_FONT_BYTES 261696u   /* 87*94*32 */
-#define MP_BLE_NOTIFY_STEP 256u     /* 0x11/0x17 每累计 256 B 回一次水位 */
+#define MP_BLE_NOTIFY_STEP 256u            /* 兼容保留旧宏定义 */
+#define MP_BLE_NOTIFY_STEP_COMPAT 1024u    /* 未订阅 0x3320 的旧客户端：每 1 KiB 回一次水位 */
+#define MP_BLE_NOTIFY_STEP_DEDICATED 2048u /* 已订阅 0x3320 的新客户端：每 2 KiB 回一次水位 */
 #define MP_BLE_ADV_ITVL 160         /* 160 × 0.625 ms = 100 ms，兼顾重开后秒扫与手机被动扫描发现率 */
 
 /* 广播里的 0x181A Service Data（对应 ble.c:58-65 的 18 B 数组）：
@@ -189,18 +191,21 @@ void mp_ble_adv(uint8_t on);
 uint8_t mp_ble_connected(void);
 uint16_t mp_ble_mtu(void);
 
+/* 通知水位步进：按是否订阅 0x3320 动态切换（未订阅 1 KiB / 已订阅 2 KiB）。 */
+uint16_t mp_ble_notify_step(void);
+
 /* 发一条 notify（<= 244 B，且 <= MTU-3）。返回 0 成功；未连接/过长返回 -1。
  * 超长直接失败而不是让协议栈截断（0x33 回读必须整块 160 B，§7.3）。
  * 0x11/0x17 的上传水位也走它（[op][written 24-bit BE]，mp_app 每跨过
- * MP_BLE_NOTIFY_STEP 发一条；web 只把它当高水位，丢一条只延后 ack）。 */
+ * mp_ble_notify_step() 或写满 total 时发一条）。 */
 int mp_ble_notify(const void *data, uint16_t len);
 
 /* app 任务取一条待处理请求；timeout_ms==0 表示不等待。
  * 返回 1 = 取到；0 = 超时/空。app 循环必须**先抽干队列再处理按键**。 */
 uint8_t mp_ble_req_get(mp_ble_req_t *out, uint32_t timeout_ms);
 
-/* 上传会话期间置 1：mp_ble 把连接间隔压到 7.5–10 ms，mp_app 停止时钟重绘/
- * 自动锁屏/电量采样（ebook_ble.c:25-28、app.c:99-117）。 */
+/* 上传会话期间置 1：mp_ble 把连接间隔压到 11.25–15 ms、协商 DLE/2M PHY，
+ * mp_app 停止时钟重绘/自动锁屏/电量采样（ebook_ble.c:25-28、app.c:99-117）。 */
 void mp_ble_set_upload_active(uint8_t on);
 uint8_t mp_ble_upload_active(void);
 

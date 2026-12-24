@@ -325,6 +325,7 @@ static uint32_t s_ble_stop_calls;
 static uint32_t s_ble_shutdown_calls;
 static uint16_t s_ble_mtu;
 static uint8_t s_ble_upload;
+static bool s_ble_dedicated_notify;
 static void (*s_ble_time_cb)(const mp_time_t *t);
 static void (*s_ble_conn_cb)(uint8_t connected);
 static void (*s_ble_wake_cb)(void);
@@ -543,6 +544,7 @@ void sim_hal_init(void)
     s_ble_shutdown_calls = 0;
     s_ble_mtu = 247;
     s_ble_upload = 0;
+    s_ble_dedicated_notify = false;
     s_ble_time_cb = NULL;
     s_ble_conn_cb = NULL;
     s_ble_wake_cb = NULL;
@@ -1460,7 +1462,13 @@ void mp_ble_shutdown(void)
 uint8_t mp_ble_running(void) { return s_ble_running ? 1u : 0u; }
 void mp_ble_adv(uint8_t on) { s_ble_adv = (on != 0); }
 uint8_t mp_ble_connected(void) { return s_ble_connected ? 1u : 0u; }
+void sim_hal_ble_set_dedicated_notify(bool on) { s_ble_dedicated_notify = on; }
 uint16_t mp_ble_mtu(void) { return s_ble_mtu; }
+uint16_t mp_ble_notify_step(void)
+{
+    return s_ble_dedicated_notify ? (uint16_t)MP_BLE_NOTIFY_STEP_DEDICATED
+                                  : (uint16_t)MP_BLE_NOTIFY_STEP_COMPAT;
+}
 
 int mp_ble_notify(const void *data, uint16_t len)
 {

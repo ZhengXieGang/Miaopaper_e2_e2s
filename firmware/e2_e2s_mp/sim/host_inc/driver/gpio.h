@@ -9,6 +9,7 @@ typedef int gpio_num_t;
 typedef enum {
     GPIO_MODE_INPUT = 1,
     GPIO_MODE_OUTPUT = 2,
+    GPIO_MODE_OUTPUT_OD = 6,
 } gpio_mode_t;
 
 typedef enum {

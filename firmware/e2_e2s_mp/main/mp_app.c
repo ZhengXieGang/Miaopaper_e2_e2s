@@ -283,7 +283,8 @@ static void upload_pm_release(void)
 }
 
 /* 锁存分压控制(GPIO45=低)与 SD 电源脚(GPIO34=高)，并释放 SD 数据线上拉防倒灌漏电。
- * 不调用 gpio_deep_sleep_hold_en()，避免全局锁死无关数字脚与外设引脚。 */
+ * 不调用 gpio_deep_sleep_hold_en()，避免全局锁死无关数字脚与外设引脚；
+ * 亦不解除 BOARD_I2C_PWR_GPIO(37) 的低电平锁存，与原厂 pm_module_deinit 保持一致。 */
 static void sleep_hold_power_pins(void)
 {
     gpio_deep_sleep_hold_dis();
@@ -1186,7 +1187,7 @@ static void view_msg1(mp_ui_state_t *v, const char *title, const char *l1)
 
 static void view_empty(mp_ui_state_t *v)
 {
-    view_msg2(v, "书库", "没有书", "用网页上传");
+    view_msg2(v, "书库", "没有书", "请上传");
 }
 
 static void view_toc_empty(mp_ui_state_t *v)
@@ -1261,7 +1262,7 @@ static void view_time_done(mp_ui_state_t *v)
 
 static void view_no_lock_img(mp_ui_state_t *v)
 {
-    view_msg2(v, "锁屏展示", "未上传锁屏图", "用网页上传");
+    view_msg2(v, "锁屏展示", "未上传锁屏图", "请上传");
 }
 
 static void view_backlight(mp_ui_state_t *v)
@@ -2677,7 +2678,7 @@ static void settings_activate(void)
             (void)mp_settings_save();
             page_commit();
         } else {
-            /* 尚未上传有效锁屏图：保持阅读数据模式并提示先通过网页上传。 */
+            /* 尚未上传有效锁屏图：保持阅读数据模式并提示先上传。 */
             go_screen(MP_SCREEN_NO_LOCK_IMG, 0);
         }
         break;
@@ -3624,7 +3625,11 @@ static void ble_data_chunk(const mp_ble_req_t *req, uint8_t kind)
     }
     mp_app_state.last_pkt_ms = now_ms();
 
-    if ((s_up_written / MP_BLE_NOTIFY_STEP) > (s_up_notified / MP_BLE_NOTIFY_STEP) ||
+    uint32_t step = mp_ble_notify_step();
+    if (step == 0u) {
+        step = MP_BLE_NOTIFY_STEP_COMPAT;
+    }
+    if ((s_up_written / step) > (s_up_notified / step) ||
         (s_up_written == s_up_total && s_up_notified != s_up_written)) {
         s_up_notified = s_up_written;
         notify_u24(op, s_up_written);
@@ -5122,14 +5127,14 @@ void mp_app_boot(void)
     s_stats_last_save_ms = ready_now;
     read_time_flush(ready_now);
 
-    /* 第一帧优先投递给 display 任务：紧接着在墨水屏 1.3 s 物理全刷期间并行初始化背光（§10.2）。 */
-    mark_dirty();
-    scene_commit(1);
-
+    /* 先完成背光芯片探测与上电（避开墨水屏高压电荷泵全刷瞬态干扰），再提交首帧（§10.2）。 */
     bool rtc_had_bl = (s_rtc.magic == MP_RTC_MAGIC && s_rtc.has_backlight != 0u);
     mp_backlight_hint_present(rtc_had_bl);
     (void)mp_backlight_init(mp_settings.backlight_level);
     mp_app_state.has_backlight = (mp_backlight_supported() || rtc_had_bl) ? 1u : 0u;
+
+    mark_dirty();
+    scene_commit(1);
 
     ESP_LOGI(TAG, "boot: books=%u storage=%u backlight=%u",
              (unsigned)s_done_n, (unsigned)ok,

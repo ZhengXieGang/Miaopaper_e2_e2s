@@ -398,14 +398,14 @@ static void fx_no_lock_img(mp_ui_state_t *st)
 {
     base_state(st, MP_SCREEN_NO_LOCK_IMG);
     left_text(st, "锁屏展示", MP_STR_UTF8);
-    msg2(st, "未上传锁屏图", "用网页上传");
+    msg2(st, "未上传锁屏图", "请上传");
 }
 
 static void fx_empty(mp_ui_state_t *st)
 {
     base_state(st, MP_SCREEN_EMPTY);
     left_text(st, "书库", MP_STR_UTF8);
-    msg2(st, "没有书", "用网页上传");
+    msg2(st, "没有书", "请上传");
 }
 
 static void fx_error(mp_ui_state_t *st)

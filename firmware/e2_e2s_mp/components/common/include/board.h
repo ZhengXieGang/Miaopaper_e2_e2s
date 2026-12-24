@@ -54,3 +54,10 @@
 #define BOARD_KEY_MENU_GPIO 7
 #define BOARD_KEY_OK_GPIO 8
 #define BOARD_KEY_COUNT 5
+
+/* 共享 I2C/音频/背光外设电源域使能脚（开漏低电平有效）。
+ * 证据：原厂 E2S 1.3.739 audio_init (@0x4202E85D..0x4202E8A1) 与 power_manager
+ * (@0x4202AC84/@0x4202AD0A)，原厂 E2 1.3.759 相同；未拉低时共享 I2C 总线
+ * (SDA=35, SCL=18) 上的 ES8311/AW2023 失电并钳位总线。 */
+#define BOARD_I2C_PWR_GPIO 37
+#define BOARD_I2C_PWR_STABLE_MS 10

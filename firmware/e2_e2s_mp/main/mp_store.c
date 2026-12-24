@@ -79,8 +79,8 @@ static uint16_t s_wslot = MP_SLOT_INVALID;
  * 文件真实大小（PORT_SPEC §6.6-1）。 */
 static uint32_t s_wdeclared;
 static uint32_t s_wwritten;
-/* 4 KiB 顺序写聚合缓冲：把每包 243 B 小写聚合为整扇区块写入 SD，消除高频读-改-写瓶颈。 */
-static uint8_t s_wbuf[4096];
+/* 8 KiB 顺序写聚合缓冲：把每包 243 B 小写聚合为整扇区块写入 SD，降低 FatFs 写放大。 */
+static uint8_t s_wbuf[8192];
 static size_t s_wbuf_len;
 
 static void set_err(const char *msg)

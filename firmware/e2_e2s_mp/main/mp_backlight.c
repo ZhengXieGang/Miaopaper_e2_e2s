@@ -3,12 +3,11 @@
 
 #include <stdbool.h>
 
+#include "board.h"
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
-#include "driver/rtc_io.h"
 #include "esp_err.h"
 #include "esp_log.h"
-#include "esp_rom_sys.h"
 #include "sdkconfig.h"
 #ifdef CONFIG_PM_ENABLE
 #include "esp_pm.h"
@@ -21,7 +20,7 @@ static const char *TAG = "mp_bl";
 #define AW2023_ADDR7 0x45
 #define AW2023_PIN_SDA 35
 #define AW2023_PIN_SCL 18
-#define AW2023_CLK_HZ 100000
+#define AW2023_CLK_HZ 400000
 
 #define AW2023_REG_RSTR 0x00
 #define AW2023_REG_GCR1 0x01
@@ -46,6 +45,7 @@ static bool s_probed;
 static bool s_supported;
 static bool s_suspended;    /* 是否处于 STANDBY 待机熄灯态，防止 init() 误跳过重新上电 */
 static bool s_hint_present; /* 跨深睡 RTC 记忆的硬件存在提示，仅 E2S 唤醒期间为 true */
+static bool s_pwr_rail_on;  /* 共享 I2C 外设电源域（GPIO37）是否已开漏拉低上电锁存 */
 #ifdef CONFIG_PM_ENABLE
 static esp_pm_lock_handle_t s_bl_on_lock;  /* 背光常亮期间禁止自动轻睡 */
 static esp_pm_lock_handle_t s_bl_io_lock;  /* 背光 I2C 通信期间禁止自动轻睡 */
@@ -120,68 +120,33 @@ static void bl_hold_awake(bool hold)
 #endif
 }
 
-/* 查询当前是否正持有背光常亮防轻睡锁。 */
-static bool bl_is_awake_held(void)
-{
-#ifdef CONFIG_PM_ENABLE
-    return s_bl_on_held;
-#else
-    return false;
-#endif
-}
-
-/* 解除背光 I2C 引脚可能残留的锁存并恢复数字 GPIO 默认态（含 RTC GPIO18）。 */
-static void bl_pins_prepare_digital(void)
-{
-    (void)rtc_gpio_hold_dis((gpio_num_t)AW2023_PIN_SCL);
-    (void)rtc_gpio_deinit((gpio_num_t)AW2023_PIN_SCL);
-    (void)gpio_hold_dis((gpio_num_t)AW2023_PIN_SDA);
-    (void)gpio_hold_dis((gpio_num_t)AW2023_PIN_SCL);
-    (void)gpio_reset_pin((gpio_num_t)AW2023_PIN_SDA);
-    (void)gpio_reset_pin((gpio_num_t)AW2023_PIN_SCL);
-}
-
+/* 深睡前仅温和将背光 I2C 引脚置浮空，不调用 gpio_reset_pin/rtc_gpio_deinit。 */
 void mp_backlight_pins_float(void)
 {
-    bl_pins_prepare_digital();
-    /* IDF i2c_common_deinit_pins() 与 gpio_reset_pin() 默认保留内部上拉，休眠前必须显式置浮空防倒灌。 */
     (void)gpio_set_pull_mode((gpio_num_t)AW2023_PIN_SDA, GPIO_FLOATING);
     (void)gpio_set_pull_mode((gpio_num_t)AW2023_PIN_SCL, GPIO_FLOATING);
 }
 
-/* 通过软件开漏 GPIO 发送 9 个 SCL 脉冲与 STOP 条件，解除可能卡死的 I2C 从机。 */
-static void bl_i2c_bitbang_clear(void)
+/* 按原厂 E2S 1.3.739 audio_init (@0x4202E85D..0x4202E8A1) 序列开启共享 I2C 外设电源域：
+ * 必须使用开漏输出拉低并锁存 0，再稳压 10 ms，严禁推挽驱动高电平。 */
+static void bl_pwr_rail_on(void)
 {
-    bl_pins_prepare_digital();
-    gpio_config_t io = {
-        .pin_bit_mask = (1ULL << AW2023_PIN_SDA) | (1ULL << AW2023_PIN_SCL),
-        .mode = GPIO_MODE_INPUT_OUTPUT_OD,
-        .pull_up_en = GPIO_PULLUP_ENABLE,
+    if (s_pwr_rail_on) {
+        return;
+    }
+    (void)gpio_hold_dis((gpio_num_t)BOARD_I2C_PWR_GPIO);
+    gpio_config_t pwr_cfg = {
+        .pin_bit_mask = 1ULL << BOARD_I2C_PWR_GPIO,
+        .mode = GPIO_MODE_OUTPUT_OD,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
         .intr_type = GPIO_INTR_DISABLE,
     };
-    (void)gpio_config(&io);
-    (void)gpio_set_level((gpio_num_t)AW2023_PIN_SDA, 1);
-    (void)gpio_set_level((gpio_num_t)AW2023_PIN_SCL, 1);
-    esp_rom_delay_us(10);
-
-    for (int i = 0; i < 9; i++) {
-        (void)gpio_set_level((gpio_num_t)AW2023_PIN_SCL, 0);
-        esp_rom_delay_us(5);
-        (void)gpio_set_level((gpio_num_t)AW2023_PIN_SCL, 1);
-        esp_rom_delay_us(5);
-    }
-
-    (void)gpio_set_level((gpio_num_t)AW2023_PIN_SCL, 0);
-    esp_rom_delay_us(5);
-    (void)gpio_set_level((gpio_num_t)AW2023_PIN_SDA, 0);
-    esp_rom_delay_us(5);
-    (void)gpio_set_level((gpio_num_t)AW2023_PIN_SCL, 1);
-    esp_rom_delay_us(5);
-    (void)gpio_set_level((gpio_num_t)AW2023_PIN_SDA, 1);
-    esp_rom_delay_us(10);
-
-    bl_pins_prepare_digital();
+    (void)gpio_config(&pwr_cfg);
+    (void)gpio_set_level((gpio_num_t)BOARD_I2C_PWR_GPIO, 0);
+    (void)gpio_hold_en((gpio_num_t)BOARD_I2C_PWR_GPIO);
+    vTaskDelay(pdMS_TO_TICKS(BOARD_I2C_PWR_STABLE_MS));
+    s_pwr_rail_on = true;
 }
 
 static esp_err_t bus_open(void)
@@ -189,7 +154,7 @@ static esp_err_t bus_open(void)
     if (s_bus) {
         return ESP_OK;
     }
-    bl_pins_prepare_digital();
+    bl_pwr_rail_on();
     i2c_master_bus_config_t cfg = {
         .i2c_port = -1,
         .sda_io_num = AW2023_PIN_SDA,
@@ -235,11 +200,10 @@ static void dev_close(void)
         (void)i2c_master_bus_reset(s_bus);
         err = i2c_master_bus_rm_device(s_dev);
     }
-    if (err == ESP_OK) {
-        s_dev = NULL;
-    } else {
+    if (err != ESP_OK) {
         ESP_LOGW(TAG, "aw2023 rm dev err=%s", esp_err_to_name(err));
     }
+    s_dev = NULL;
 }
 
 static void bus_close(void)
@@ -253,7 +217,6 @@ static void bus_close(void)
         esp_err_t err = i2c_del_master_bus(s_bus);
         if (err == ESP_OK) {
             s_bus = NULL;
-            mp_backlight_pins_float();
         } else {
             ESP_LOGW(TAG, "i2c del bus err=%s", esp_err_to_name(err));
         }
@@ -308,19 +271,6 @@ static uint8_t work_mode_get(void)
     return (uint8_t)(v & 0x01u);
 }
 
-/* 读改写单字节寄存器，保留掩码外寄存器位并优先透传读取错误。 */
-static esp_err_t reg_rmw(uint8_t reg, uint8_t mask, uint8_t bits)
-{
-    uint8_t v = 0;
-    esp_err_t rd_err = reg_read(reg, &v);
-    if (rd_err != ESP_OK) {
-        v = 0;
-    }
-    v = (uint8_t)((v & (uint8_t)(~mask)) | (bits & mask));
-    esp_err_t wr_err = reg_write(reg, v);
-    return (rd_err != ESP_OK) ? rd_err : wr_err;
-}
-
 /* 保留首个非零错误码，避免按位或破坏标准 esp_err_t 数值。 */
 static void bl_acc_err(esp_err_t *acc, esp_err_t err)
 {
@@ -329,28 +279,43 @@ static void bl_acc_err(esp_err_t *acc, esp_err_t err)
     }
 }
 
+/* 读改写容错对齐 v1.3 / 原厂 1.3.739：读取失败时回退为 0，最终以写结果为准。 */
 static esp_err_t work_mode_set(uint8_t mode)
 {
-    uint8_t bit = (mode == AW2023_ACTIVE_MODE) ? 0x01u : 0x00u;
-    return reg_rmw(AW2023_REG_GCR1, 0x01u, bit);
+    uint8_t v = 0;
+    if (reg_read(AW2023_REG_GCR1, &v) != ESP_OK) {
+        v = 0;
+    }
+    v = (mode == AW2023_ACTIVE_MODE) ? (uint8_t)(v | 0x01u)
+                                     : (uint8_t)(v & ~0x01u);
+    return reg_write(AW2023_REG_GCR1, v);
 }
 
 static esp_err_t led0_turn_onoff(uint8_t on)
 {
-    return reg_rmw(AW2023_REG_LCTR, 0x01u, on ? 0x01u : 0x00u);
+    uint8_t v = 0;
+    if (reg_read(AW2023_REG_LCTR, &v) != ESP_OK) {
+        v = 0;
+    }
+    v = on ? (uint8_t)(v | 0x01u) : (uint8_t)(v & ~0x01u);
+    return reg_write(AW2023_REG_LCTR, v);
 }
 
-/* 清零高 4 位呼吸/淡出控制位并拉满低 4 位恒流，确保恒为手动常亮 PWM 模式。 */
+/* 清零高 4 位呼吸/淡出控制位并按参数写入低 4 位恒流，确保关灯清零、亮灯常亮 PWM 模式。 */
 static esp_err_t led0_current_set(uint8_t imax)
 {
-    (void)imax;
-    return reg_write(AW2023_REG_LCFG0, 0x0Fu);
+    return reg_write(AW2023_REG_LCFG0, (uint8_t)(imax & 0x0Fu));
 }
 
 static esp_err_t global_current_set(uint8_t sel)
 {
     /* 与原厂驱动保持一致：低 2 位始终拉满为 3（仅由 PWM 控制亮度）。 */
-    return reg_rmw(AW2023_REG_GCR2, 0x03u, (uint8_t)((sel & 0x03u) | 0x03u));
+    uint8_t v = 0;
+    if (reg_read(AW2023_REG_GCR2, &v) != ESP_OK) {
+        v = 0;
+    }
+    v = (uint8_t)(((v & ~0x03u) | (sel & 0x03u)) | 0x03u);
+    return reg_write(AW2023_REG_GCR2, v);
 }
 
 static bool soft_reset_ready(void)
@@ -368,77 +333,72 @@ static bool soft_reset_ready(void)
     return false;
 }
 
-/* 彻底释放 I2C 控制器并以软件 9-SCL + STOP 解卡总线，规避 S3 硬件清线假成功缺陷。 */
+/* 仅复位 I2C 主机状态机；运行期禁止销毁重建总线，规避 deinit_pins 禁用输出。 */
 static void bl_bus_recover(void)
 {
-    bus_close();
-    if (!s_bus) {
-        bl_i2c_bitbang_clear();
-    } else {
+    dev_close();
+    if (s_bus != NULL) {
         (void)i2c_master_bus_reset(s_bus);
     }
     vTaskDelay(pdMS_TO_TICKS(5));
 }
 
-/* 探测 0x45 REG 0x00 芯片 ID：避开 0-byte probe；仅在 ACK 成功或已知 E2S 跨深睡时允许软复位恢复。 */
-static bool probe_chip_rounds(int max_rounds, bool allow_bitbang)
-{
-    uint8_t last_id = 0;
-    esp_err_t last_rd_err = ESP_ERR_NOT_FOUND;
-    bool got_ack = false;
-
-    for (int round = 0; round < max_rounds; round++) {
-        if (round > 0 && allow_bitbang) {
-            bl_bus_recover();
-        }
-        if (dev_open() == ESP_OK) {
-            for (int i = 0; i < 2; i++) {
-                uint8_t id = 0;
-                last_rd_err = reg_read(AW2023_REG_RSTR, &id);
-                if (last_rd_err == ESP_OK) {
-                    got_ack = true;
-                    last_id = id;
-                    if (id == AW2023_CHIP_ID) {
-                        dev_close();
-                        ESP_LOGI(TAG, "aw2023 detected (id=0x%02x); backlight enabled (E2S mode)",
-                                 AW2023_CHIP_ID);
-                        return true;
-                    }
-                    break;
-                }
-                if (i == 0) {
-                    vTaskDelay(pdMS_TO_TICKS(5));
-                }
-            }
-            /* 严格守住不对 E2 盲写红线：仅确认读到 ACK 或 RTC 已记为 E2S 才允许软复位。 */
-            if ((got_ack || s_hint_present) && soft_reset_ready()) {
-                dev_close();
-                ESP_LOGI(TAG, "aw2023 recovered (id=0x%02x); backlight enabled (E2S mode)",
-                         AW2023_CHIP_ID);
-                return true;
-            }
-            dev_close();
-        }
-
-        bus_close();
-        if (round + 1 < max_rounds) {
-            vTaskDelay(pdMS_TO_TICKS(10));
-        }
-    }
-
-    if (!got_ack) {
-        ESP_LOGI(TAG, "aw2023 read 0x%02x miss (%s); backlight disabled (E2 mode)",
-                 AW2023_ADDR7, esp_err_to_name(last_rd_err));
-    } else {
-        ESP_LOGW(TAG, "aw2023 id mismatch (0x%02x); backlight disabled",
-                 (unsigned)last_id);
-    }
-    return false;
-}
-
+/* 开机只读探测 0x45（对齐 v1.3/56e3f8b 真机验证路径），无应答且非已知 E2S 时立即释放总线；
+ * 仅在收到有效 ACK 或 RTC 已记忆 E2S 时允许软复位校验芯片 ID，严防对 E2 盲写。 */
 static bool probe_chip(void)
 {
-    return probe_chip_rounds(s_hint_present ? 3 : 2, true);
+    int max_rounds = s_hint_present ? 2 : 1;
+    esp_err_t last_err = ESP_ERR_NOT_FOUND;
+
+    for (int round = 0; round < max_rounds; round++) {
+        if (round > 0) {
+            bl_bus_recover();
+        }
+        if (bus_open() != ESP_OK) {
+            ESP_LOGW(TAG, "i2c bus open failed; backlight disabled");
+            return false;
+        }
+
+        esp_err_t err = ESP_ERR_NOT_FOUND;
+        for (int i = 0; i < 2; i++) {
+            err = i2c_master_probe(s_bus, AW2023_ADDR7, 50);
+            if (err == ESP_OK) {
+                break;
+            }
+            if (i == 0) {
+                vTaskDelay(pdMS_TO_TICKS(5));
+            }
+        }
+        last_err = err;
+        if (err != ESP_OK && !s_hint_present) {
+            ESP_LOGI(TAG, "aw2023 probe 0x%02x miss (%s); backlight disabled (E2 mode)",
+                     AW2023_ADDR7, esp_err_to_name(err));
+            bus_close();
+            return false;
+        }
+
+        if (dev_open() != ESP_OK) {
+            bus_close();
+            if (round + 1 < max_rounds) {
+                continue;
+            }
+            return false;
+        }
+        uint8_t id = chip_id_get();
+        bool id_ok = (id == AW2023_CHIP_ID) || soft_reset_ready();
+        dev_close();
+        if (id_ok) {
+            ESP_LOGI(TAG, "aw2023 detected (id=0x%02x); backlight enabled (E2S mode)",
+                     AW2023_CHIP_ID);
+            return true;
+        }
+        ESP_LOGW(TAG, "aw2023 id mismatch (0x%02x); probe=%s",
+                 (unsigned)id, esp_err_to_name(last_err));
+        bus_close();
+    }
+
+    ESP_LOGW(TAG, "aw2023 disabled after probe miss (%s)", esp_err_to_name(last_err));
+    return false;
 }
 
 static esp_err_t bl_apply_hw(uint8_t lv, bool force_reset)
@@ -461,16 +421,11 @@ static esp_err_t bl_apply_hw(uint8_t lv, bool force_reset)
     }
 
     if (force_reset || work_mode_get() != AW2023_ACTIVE_MODE) {
+        /* 与原厂 1.3.739 对齐：软复位轮询超次仍继续执行后续点亮写入。 */
         if (!soft_reset_ready()) {
-            dev_close();
-            return ESP_FAIL;
+            ESP_LOGW(TAG, "aw2023 reset poll missed, continuing active write");
         }
-        esp_err_t mode_err = work_mode_set(AW2023_ACTIVE_MODE);
-        bl_acc_err(&err, mode_err);
-        if (mode_err == ESP_OK) {
-            /* 退出 STANDBY 进入 ACTIVE 后留出内部基准与振荡器起振稳定时间。 */
-            esp_rom_delay_us(1000);
-        }
+        bl_acc_err(&err, work_mode_set(AW2023_ACTIVE_MODE));
     }
     bl_acc_err(&err, global_current_set(AW2023_OUTPUT_CURRENT_5MA));
     bl_acc_err(&err, led0_current_set(15));
@@ -497,23 +452,6 @@ static esp_err_t bl_suspend_hw(void)
     return err;
 }
 
-/* 核实 AW2023 硬件寄存器当前是否确实处于 ACTIVE 且 LED0 点亮状态。 */
-static bool bl_verify_hw_lit(void)
-{
-    if (dev_open() != ESP_OK) {
-        dev_close();
-        return false;
-    }
-    uint8_t gcr1 = 0;
-    uint8_t lctr = 0;
-    bool ok = (reg_read(AW2023_REG_GCR1, &gcr1) == ESP_OK) &&
-              (reg_read(AW2023_REG_LCTR, &lctr) == ESP_OK) &&
-              ((gcr1 & 0x01u) == AW2023_ACTIVE_MODE) &&
-              ((lctr & 0x01u) == 0x01u);
-    dev_close();
-    return ok;
-}
-
 void mp_backlight_hint_present(bool present)
 {
     s_hint_present = present;
@@ -524,9 +462,6 @@ int mp_backlight_set(uint8_t level)
     if (!s_supported) {
         s_level = 0;
         s_suspended = true;
-        bl_io_acquire();
-        bus_close();
-        bl_io_release();
         bl_hold_awake(false);
         return -1;
     }
@@ -534,8 +469,7 @@ int mp_backlight_set(uint8_t level)
     uint8_t lv = clamp_level(level);
 
     bl_io_acquire();
-    bool force_reset = (lv > 0u) ? s_suspended : false;
-    esp_err_t err = bl_apply_hw(lv, force_reset);
+    esp_err_t err = bl_apply_hw(lv, false);
     for (int retry = 0; err != ESP_OK && retry < 2; retry++) {
         ESP_LOGW(TAG, "backlight lv=%u err=%d, recovering i2c bus (%d/2)",
                  (unsigned)lv, (int)err, retry + 1);
@@ -544,8 +478,7 @@ int mp_backlight_set(uint8_t level)
     }
 
     if (lv == 0u) {
-        /* 关灯进 STANDBY 后无条件关闭 I2C 总线，确保 s_bus!=NULL 必持轻睡锁。 */
-        bus_close();
+        /* 关灯进 STANDBY 后保持总线句柄常驻，仅释放常亮锁恢复轻睡省电。 */
         s_level = 0;
         s_suspended = true;
         bl_hold_awake(false);
@@ -559,9 +492,6 @@ int mp_backlight_set(uint8_t level)
     }
 
     if (err != ESP_OK) {
-        if (!bl_is_awake_held() || s_suspended) {
-            bus_close();
-        }
         bl_io_release();
         ESP_LOGW(TAG, "backlight level=%u err=%d", (unsigned)lv, (int)err);
         return -1;
@@ -580,20 +510,6 @@ int mp_backlight_set(uint8_t level)
 int mp_backlight_init(uint8_t level)
 {
     uint8_t lv = clamp_level(level);
-    if (s_probed && s_supported && lv > 0u && lv == s_level && !s_suspended) {
-        bl_io_acquire();
-        bool hw_lit = bl_verify_hw_lit();
-        if (hw_lit) {
-            /* 硬件确仍处于 ACTIVE 点亮态：仅补齐常亮锁，跳过冗余软复位防闪烁。 */
-            bl_hold_awake(true);
-            bl_io_release();
-            return 0;
-        }
-        /* 外设初始化期间若发生复位或掉电：回收旧总线后回退完整重亮流程。 */
-        bus_close();
-        bl_io_release();
-        s_suspended = true;
-    }
     if (!s_probed) {
         bl_io_acquire();
         bool ok = probe_chip();
@@ -640,9 +556,8 @@ void mp_backlight_suspend(void)
         bl_hold_awake(false);
         return;
     }
-    if (s_suspended && s_level == 0u && s_bus == NULL) {
-        /* 锁屏前本已关灯待机并关闭总线：跳过冗余 I2C 重开，仅确保引脚浮空并放锁。 */
-        mp_backlight_pins_float();
+    if (s_suspended && s_level == 0u) {
+        /* 锁屏前本已关灯待机：跳过冗余 I2C 写入与浮空操作，轻睡隔离由硬件自动处理。 */
         bl_hold_awake(false);
         return;
     }
@@ -653,8 +568,7 @@ void mp_backlight_suspend(void)
         bl_bus_recover();
         (void)bl_suspend_hw();
     }
-    /* 浅锁屏进自动轻睡前必须关闭 I2C 总线，规避引脚隔离与控制器挂死。 */
-    bus_close();
+    /* 浅锁屏不销毁总线、不浮空引脚，规避二次建总线禁用输出。 */
     s_suspended = true;
     /* 锁屏前无条件释放常亮锁，恢复完整轻睡/深睡功耗控制。 */
     bl_hold_awake(false);
@@ -663,16 +577,15 @@ void mp_backlight_suspend(void)
 
 void mp_backlight_deep_sleep(void)
 {
-    if (s_probed && s_supported && s_suspended && s_bus == NULL) {
-        /* lock() 阶段已成功让 AW2023 进入 STANDBY 并销毁总线，仅兜底浮空引脚后跳过重复 I2C 扰动。 */
-        mp_backlight_pins_float();
-        bl_hold_awake(false);
-        return;
-    }
     mp_backlight_suspend();
     s_suspended = true;
     bl_io_acquire();
     bus_close();
+    mp_backlight_pins_float();
+    if (s_pwr_rail_on) {
+        /* 对齐原厂 pm_module_deinit (@0x4202AC84)：深睡前保持 GPIO37 低电平锁存不断电。 */
+        (void)gpio_hold_en((gpio_num_t)BOARD_I2C_PWR_GPIO);
+    }
     bl_io_release();
 }
 
