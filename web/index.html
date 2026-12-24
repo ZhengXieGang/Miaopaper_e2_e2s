@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>E2 / E2S 工具箱</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <!-- 主工作区（与 Android App 1:1 结构对齐） -->
+  <div id="app-shell" class="app-shell">
+    <header class="app-topbar">
+      <div class="topbar-inner">
+        <h1 class="topbar-title">E2 / E2S 工具箱</h1>
+        <div class="topbar-actions">
+          <span class="version-badge" id="version-badge">v1.3.2</span>
+          <button type="button" class="topbar-btn" id="btn-export-log">
+            <svg viewBox="0 0 24 24" class="icon-sm" aria-hidden="true">
+              <path d="M12.5 4.8H5.3V19.2H19.2V12" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+              <path d="M11 13L19.6 4.4M14 4.4H19.6V10" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span>导出日志</span>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <main class="app-main" id="app-main">
+      <div class="main-inner">
+        <!-- Web Bluetooth 环境检测提示（仅不支持或非安全上下文时显示） -->
+        <section id="env-warning" class="status-banner tone-warning" hidden aria-live="polite">
+          <div class="banner-head">
+            <span class="status-dot" aria-hidden="true"></span>
+            <h2 class="banner-title" id="env-warning-title">当前环境不支持 Web Bluetooth</h2>
+            <button type="button" class="small-outline-btn" id="btn-copy-url">复制网址</button>
+          </div>
+          <p class="banner-detail" id="env-warning-detail">请使用桌面或 Android 的 Chrome / Edge，并通过 HTTPS 或 localhost 打开本页面。本地文件校验、TXT 转码与锁屏图制作仍可正常体验。</p>
+        </section>
+
+        <!-- 动态状态横幅（复刻 StatusBanner） -->
+        <section id="status-banner" class="status-banner tone-neutral" hidden aria-live="polite">
+          <div class="banner-head">
+            <span id="status-icon" class="status-icon" aria-hidden="true"></span>
+            <h2 class="banner-title" id="status-title">就绪</h2>
+            <span class="banner-pct mono" id="status-pct" hidden>0%</span>
+            <button type="button" class="small-outline-btn" id="btn-dismiss-status" hidden>关闭</button>
+          </div>
+          <div class="banner-body" id="status-body" hidden>
+            <p class="banner-detail" id="status-detail"></p>
+            <button type="button" class="small-outline-btn" id="btn-cancel-task" hidden>取消</button>
+          </div>
+          <div class="linear-progress" id="status-progress-wrap" hidden>
+            <progress id="status-progress" class="native-progress" max="100" value="0">0%</progress>
+          </div>
+        </section>
+
+        <!-- Tab 1：刷机 -->
+        <section id="panel-flash" class="tab-panel" role="tabpanel" aria-labelledby="tab-flash" tabindex="0">
+          <div class="panel-stack">
+            <!-- 卡片 1：设备 -->
+            <article class="toolbox-card" id="card-device-flash">
+              <div class="card-head">
+                <span class="step-badge" id="step-badge-1">1</span>
+                <h2 class="card-title">设备</h2>
+                <button type="button" class="card-action-btn is-primary" id="btn-device-flash">扫描</button>
+              </div>
+              <div class="card-body" id="device-slot-flash"></div>
+            </article>
+
+            <!-- 卡片 2：固件 -->
+            <article class="toolbox-card" id="card-firmware" data-drop="firmware">
+              <div class="card-head">
+                <span class="step-badge" id="step-badge-2">2</span>
+                <h2 class="card-title">固件</h2>
+                <div class="head-actions">
+                  <button type="button" class="small-outline-btn" id="btn-use-online-fw" hidden>在线最新</button>
+                  <button type="button" class="card-action-btn is-primary" id="btn-pick-firmware">选择文件</button>
+                </div>
+              </div>
+              <div class="card-body" id="firmware-slot"></div>
+            </article>
+
+            <button type="button" class="primary-full-btn" id="btn-flash" disabled>刷入固件</button>
+          </div>
+        </section>
+
+        <!-- Tab 2：传输 -->
+        <section id="panel-transfer" class="tab-panel" role="tabpanel" aria-labelledby="tab-transfer" hidden>
+          <div class="panel-stack">
+            <!-- 卡片 1：阅读器 -->
+            <article class="toolbox-card" id="card-device-reader">
+              <div class="card-head">
+                <span class="card-icon-badge" id="reader-icon-badge" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" class="icon-md">
+                    <path d="M6.6 7.4L17 16.6L11.5 21V3L17 7.4L6.6 16.6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+                  </svg>
+                </span>
+                <h2 class="card-title">阅读器</h2>
+                <button type="button" class="card-action-btn is-primary" id="btn-device-reader">扫描</button>
+              </div>
+              <div class="card-body" id="device-slot-reader"></div>
+            </article>
+
+            <!-- 卡片 2：电子书 -->
+            <article class="toolbox-card" id="card-book" data-drop="book">
+              <div class="card-head">
+                <span class="card-icon-badge" id="book-icon-badge" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" class="icon-md">
+                    <path d="M12 6L4 4.5V18.2L12 19.7L20 18.2V4.5L12 6V19.7" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+                  </svg>
+                </span>
+                <h2 class="card-title">电子书</h2>
+                <button type="button" class="card-action-btn is-primary" id="btn-pick-book">选择 TXT</button>
+              </div>
+              <div class="card-body" id="book-slot"></div>
+            </article>
+
+            <!-- 卡片 3：锁屏图片 -->
+            <article class="toolbox-card" id="card-lock" data-drop="image">
+              <div class="card-head">
+                <span class="card-icon-badge" id="lock-icon-badge" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" class="icon-md">
+                    <rect x="3.4" y="3.4" width="17.2" height="17.2" rx="3.4" fill="none" stroke="currentColor" stroke-width="1.9"/>
+                    <circle cx="8.8" cy="9.2" r="1.6" fill="currentColor"/>
+                    <path d="M5.2 17.6L10.4 12.6L13.8 15.4L16.8 11.6L19.6 17.6" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+                  </svg>
+                </span>
+                <h2 class="card-title">锁屏图片</h2>
+                <div class="head-actions">
+                  <button type="button" class="small-outline-btn" id="btn-edit-lock" hidden>编辑</button>
+                  <button type="button" class="card-action-btn is-primary" id="btn-pick-lock">选择图片</button>
+                </div>
+              </div>
+              <div class="card-body" id="lock-slot"></div>
+            </article>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <!-- 固定底部双 Tab 栏（1:1 复刻 BottomTabBar） -->
+    <nav class="bottom-tabbar" aria-label="主功能切换">
+      <div class="tabbar-inner" role="tablist" aria-label="功能页签">
+        <button type="button" class="tab-item" role="tab" id="tab-flash" aria-selected="true">
+          <span class="tab-pill" aria-hidden="true">
+            <svg viewBox="0 0 24 24" class="icon-tab">
+              <rect x="5.5" y="5.5" width="13" height="13" rx="2.6" fill="none" stroke="currentColor" stroke-width="1.9"/>
+              <rect x="9.2" y="9.2" width="5.6" height="5.6" rx="1.1" fill="currentColor"/>
+              <path d="M8.8 2.6V5.5M15.2 2.6V5.5M8.8 18.5V21.4M15.2 18.5V21.4M2.6 8.8H5.5M2.6 15.2H5.5M18.5 8.8H21.4M18.5 15.2H21.4" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>
+            </svg>
+          </span>
+          <span class="tab-label">刷机</span>
+        </button>
+        <button type="button" class="tab-item" role="tab" id="tab-transfer" aria-selected="false">
+          <span class="tab-pill" aria-hidden="true">
+            <svg viewBox="0 0 24 24" class="icon-tab">
+              <path d="M5 8.4H18.8M14 4L18.8 8.4L14 12.8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+              <path d="M19 15.6H5.2M10 11.2L5.2 15.6L10 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </span>
+          <span class="tab-label">传输</span>
+        </button>
+      </div>
+    </nav>
+  </div>
+
+  <!-- 独立全屏锁屏图编辑器（1:1 复刻 LockImageEditorScreen） -->
+  <section id="lock-editor" class="lock-editor" hidden aria-label="编辑锁屏图">
+    <header class="editor-topbar">
+      <div class="editor-topbar-inner">
+        <button type="button" class="text-btn" id="btn-editor-cancel">取消</button>
+        <h2 class="editor-title">编辑锁屏图</h2>
+        <button type="button" class="editor-done-btn" id="btn-editor-done">完成</button>
+      </div>
+    </header>
+
+    <div class="editor-preview-strip">
+      <div class="editor-preview-frame">
+        <canvas id="editor-preview-canvas" width="250" height="122" aria-label="墨水屏实时效果预览"></canvas>
+      </div>
+    </div>
+
+    <div class="editor-stage" id="editor-stage">
+      <canvas id="editor-crop-canvas" aria-label="原图自由裁剪画布，支持拖动平移与双指或滚轮缩放"></canvas>
+    </div>
+
+    <div class="editor-panel">
+      <div class="editor-panel-inner">
+        <div class="segmented" role="group" aria-label="墨水屏抖动算法" id="editor-dither-group">
+          <button type="button" class="seg-btn is-selected" data-mode="atkinson" aria-pressed="true">清晰</button>
+          <button type="button" class="seg-btn" data-mode="floyd" aria-pressed="false">细腻</button>
+          <button type="button" class="seg-btn" data-mode="bayer" aria-pressed="false">网点</button>
+          <button type="button" class="seg-btn" data-mode="threshold" aria-pressed="false">黑白</button>
+        </div>
+
+        <label class="slider-row" for="editor-brightness">
+          <span class="slider-label" id="editor-brightness-label">亮度</span>
+          <input type="range" id="editor-brightness" min="-100" max="100" step="1" value="0">
+          <span class="slider-val mono" id="editor-brightness-val">0</span>
+        </label>
+
+        <label class="slider-row" for="editor-contrast">
+          <span class="slider-label">对比度</span>
+          <input type="range" id="editor-contrast" min="-100" max="100" step="1" value="0">
+          <span class="slider-val mono" id="editor-contrast-val">0</span>
+        </label>
+
+        <div class="editor-chips">
+          <button type="button" class="editor-chip" id="btn-editor-rotate">旋转</button>
+          <button type="button" class="editor-chip" id="btn-editor-fit">完整</button>
+          <button type="button" class="editor-chip" id="btn-editor-invert">反色</button>
+          <button type="button" class="editor-chip" id="btn-editor-reset" disabled>重置</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 原生模态确认对话框（复刻 ConfirmDialog，无冗余 role/aria-modal） -->
+  <dialog id="confirm-flash-dialog" class="modal-dialog" aria-labelledby="confirm-dialog-title">
+    <h1 id="confirm-dialog-title" class="dialog-title">刷入固件？</h1>
+    <div class="dialog-meta" id="confirm-dialog-meta"></div>
+    <p class="dialog-note" id="confirm-dialog-note">写入非运行 OTA 槽并重启，电量需 ≥20%。</p>
+    <form method="dialog" class="dialog-actions">
+      <button value="cancel" class="text-btn" autofocus>取消</button>
+      <button value="confirm" class="dialog-confirm-btn">刷入</button>
+    </form>
+  </dialog>
+
+  <!-- 隐藏文件选择器 -->
+  <input type="file" id="input-firmware" accept=".bin,application/octet-stream" hidden>
+  <input type="file" id="input-book" accept=".txt,text/plain" hidden>
+  <input type="file" id="input-lock-image" accept="image/*" hidden>
+
+  <!-- 轻提示 Toast -->
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>
